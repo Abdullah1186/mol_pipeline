@@ -31,11 +31,17 @@ class WriteDB(Step):
         out_path = Path(ctx.params.output_dir) / out_name
 
         src = connect(ctx.input.path)
-        dst = connect(str(out_path))
-        # Single transaction: ASE DB is SQLite under the hood, so one commit
-        # for all N rows beats N commits by 5-10x on large sets.
-        with dst:
-            for sid in kept_source_ids:
-                dst.write(src.get(sid).toatoms())
+        # Output is private to this run, so skip the per-write lock file.
+        dst = connect(str(out_path), use_lock_file=False)
+        # One sequential scan of the source instead of src.get(sid) per row
+        # (each get() opens a fresh SQLite connection). select() yields rows
+        # in id order, the same order LoadDB produced kept_source_ids in.
+        # `with src, dst:` holds one connection on each side for the whole
+        # loop (ASE otherwise reconnects per row) and commits dst once.
+        kept = set(kept_source_ids)
+        with src, dst:
+            for row in src.select():
+                if row.id in kept:
+                    dst.write(row.toatoms())
 
         return {"output_path": str(out_path)}

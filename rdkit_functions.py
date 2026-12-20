@@ -1,5 +1,4 @@
 from rdkit import Chem
-from bond_analyze import get_bond_order, geom_predictor
 import torch
 
 
@@ -112,14 +111,48 @@ def build_molecule(positions, atom_types, dataset_info):
     atom_decoder = dataset_info["atom_decoder"]
     X, A, E = build_xae_molecule(positions, atom_types, dataset_info)
     mol = Chem.RWMol()
-    for atom in X:
-        a = Chem.Atom(atom_decoder[atom.item()])
-        mol.AddAtom(a)
+    for atom in X.tolist():
+        mol.AddAtom(Chem.Atom(atom_decoder[atom]))
 
-    all_bonds = torch.nonzero(A)
-    for bond in all_bonds:
-        mol.AddBond(bond[0].item(), bond[1].item(), bond_dict[E[bond[0], bond[1]].item()])
+    # nonzero() returns bonds in row-major order, same as before.
+    for i, j in torch.nonzero(A).tolist():
+        mol.AddBond(i, j, bond_dict[int(E[i, j])])
     return mol
+
+
+# Per-dataset (n_types x n_types x 3) tensor of bond-length thresholds
+# (single, double, triple) in pm, margins included. Entry [lo, hi] mirrors
+# get_bond_order(decoder[lo], decoder[hi], ...) with lo <= hi, i.e. the
+# same sorted-pair lookup the old per-pair loop used. -inf = no such bond.
+_THRESHOLD_CACHE: dict = {}
+
+
+def _bond_thresholds(dataset_info) -> torch.Tensor:
+    from bond_analyze import bonds1, bonds2, bonds3, margin1, margin2, margin3
+
+    decoder = tuple(dataset_info["atom_decoder"])
+    key = (dataset_info["name"], decoder)
+    if key in _THRESHOLD_CACHE:
+        return _THRESHOLD_CACHE[key]
+
+    if dataset_info["name"] not in ("qm9", "qm9_second_half", "qm9_first_half", "geom"):
+        raise ValueError(f"No bond predictor for dataset {dataset_info['name']!r}")
+
+    neg = float("-inf")
+    n = len(decoder)
+    t = torch.full((n, n, 3), neg, dtype=torch.float32)
+    for lo in range(n):
+        for hi in range(lo, n):
+            a1, a2 = decoder[lo], decoder[hi]
+            if a2 not in bonds1.get(a1, {}):
+                continue  # no typical single-bond length -> never bonded
+            t1 = bonds1[a1][a2] + margin1
+            t2 = bonds2[a1][a2] + margin2 if a2 in bonds2.get(a1, {}) else neg
+            t3 = bonds3[a1][a2] + margin3 if a2 in bonds3.get(a1, {}) else neg
+            t[lo, hi] = torch.tensor([t1, t2, t3])
+            t[hi, lo] = t[lo, hi]  # (i, j) lookups are symmetrised via sorting
+    _THRESHOLD_CACHE[key] = t
+    return t
 
 
 def build_xae_molecule(positions, atom_types, dataset_info):
@@ -131,27 +164,31 @@ def build_xae_molecule(positions, atom_types, dataset_info):
         X: N         (int)
         A: N x N     (bool)                  (binary adjacency matrix)
         E: N x N     (int)  (bond type, 0 if no bond) such that A = E.bool()
+
+    Vectorised equivalent of the old O(N^2) Python loop over
+    get_bond_order / geom_predictor: identical float32 distances and
+    thresholds, so the resulting bonds are bit-for-bit the same.
     """
-    atom_decoder = dataset_info['atom_decoder']
     n = positions.shape[0]
     X = atom_types
-    A = torch.zeros((n, n), dtype=torch.bool)
-    E = torch.zeros((n, n), dtype=torch.int)
+    thr = _bond_thresholds(dataset_info)
 
     pos = positions.unsqueeze(0)
-    dists = torch.cdist(pos, pos, p=2).squeeze(0)
-    for i in range(n):
-        for j in range(i):
-            pair = sorted([atom_types[i], atom_types[j]])
-            if dataset_info['name'] == 'qm9' or dataset_info['name'] == 'qm9_second_half' or dataset_info['name'] == 'qm9_first_half':
-                order = get_bond_order(atom_decoder[pair[0]], atom_decoder[pair[1]], dists[i, j])
-            elif dataset_info['name'] == 'geom':
-                order = geom_predictor((atom_decoder[pair[0]], atom_decoder[pair[1]]), dists[i, j], limit_bonds_to_one=True)
-            # TODO: a batched version of get_bond_order to avoid the for loop
-            if order > 0:
-                # Warning: the graph should be DIRECTED
-                A[i, j] = 1
-                E[i, j] = order
+    d = 100 * torch.cdist(pos, pos, p=2).squeeze(0)    # pm, float32
+
+    types = atom_types.long()
+    pair_thr = thr[types.unsqueeze(1), types.unsqueeze(0)]   # N x N x 3
+    single = d < pair_thr[..., 0]
+    double = single & (d < pair_thr[..., 1])
+    triple = double & (d < pair_thr[..., 2])
+    E = single.int() + double.int() + triple.int()
+
+    if dataset_info["name"] == "geom":
+        E = (E > 0).int()   # geom_predictor(..., limit_bonds_to_one=True)
+
+    # Old loop only filled the strict lower triangle (j < i): directed graph.
+    E = torch.tril(E, diagonal=-1)
+    A = E.bool()
     return X, A, E
 
 if __name__ == '__main__':

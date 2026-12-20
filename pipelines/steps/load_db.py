@@ -22,11 +22,15 @@ class LoadDB(Step):
 
         molecules = []
         source_ids = []
-        for row in connect(ctx.input.path).select():
-            atoms = row.toatoms()
-            positions = torch.tensor(atoms.positions, dtype=torch.float32)
-            atom_types = torch.tensor([encoder[s] for s in atoms.get_chemical_symbols()])
-            molecules.append((positions, atom_types))
-            source_ids.append(row.id)
+        db = connect(ctx.input.path)
+        # `with db:` keeps one SQLite connection open for the whole scan;
+        # without it ASE reconnects for every row (the dominant load cost).
+        with db:
+            for row in db.select():
+                atoms = row.toatoms()
+                positions = torch.tensor(atoms.positions, dtype=torch.float32)
+                atom_types = torch.tensor([encoder[s] for s in atoms.get_chemical_symbols()])
+                molecules.append((positions, atom_types))
+                source_ids.append(row.id)
 
         return {"molecules": molecules, "source_ids": source_ids}
