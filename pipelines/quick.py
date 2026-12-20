@@ -24,12 +24,16 @@ _NO_FILTERS = FilterFlags(valid=False, unique=False, even_electrons=False)
 
 def generate_raw_jsons(
     inp: Input, out_dir: Path, *, include_smiles: bool = False,
+    on_progress=None,
 ) -> tuple[Path | None, Path]:
     """Load `inp` and write <name>_raw.ecomp.json into `out_dir`.
 
     When include_smiles is True (default: False) also writes
     <name>_raw.smiles.json. The default skips SMILES because the
     dashboard doesn't read them and the RDKit pass is the dominant cost.
+
+    on_progress: optional callable(stage, done, total), forwarded to the
+    steps via RunContext so the UI can show per-molecule progress.
 
     Returns (smiles_path_or_None, ecomp_path).
     """
@@ -49,7 +53,10 @@ def generate_raw_jsons(
         metrics_csv=str(out_dir / "_unused.csv"),
         artifacts_dir=str(out_dir / "_quick_manifest"),
     )
-    ctx = RunContext(run_id=run_id, params=params, manifest=manifest, input=inp)
+    ctx = RunContext(
+        run_id=run_id, params=params, manifest=manifest, input=inp,
+        progress=on_progress,
+    )
 
     load_out = LoadDB().execute(ctx)
     json_out = WriteJSONs(

@@ -67,7 +67,9 @@ def _run_pair(ctx: RunContext) -> None:
 
     # 6. write filtered DB + filtered JSONs (basename matches the .db stem
     # so the three files sit side by side: <name>_filtered_VU.{db,smiles.json,ecomp.json})
-    WriteDB().execute(ctx, kept_source_ids=bag["kept_source_ids"])
+    WriteDB().execute(
+        ctx, kept_source_ids=bag["kept_source_ids"], n_source_rows=total,
+    )
     filtered_basename = Path(
         catalog.filtered_db_name(ctx.input.name, filters=ctx.params.filters)
     ).stem
@@ -99,8 +101,9 @@ def run(params: Params, on_progress=None) -> Manifest:
     """Execute the pipeline against an in-memory Params. Returns the
     Manifest so callers (CLI, Streamlit UI, tests) can inspect lineage.
 
-    on_progress: optional callable(index, total, name) called before each
-    input is processed. Lets the UI drive a progress bar."""
+    on_progress: optional callable(file_idx, n_files, name, stage, done, total)
+    called as each input's long steps (load_db, evaluate, write_db) work
+    through molecules. Lets the UI drive a progress bar with an ETA."""
     run_id = new_run_id()
     manifest = Manifest(
         run_id=run_id,
@@ -118,12 +121,15 @@ def run(params: Params, on_progress=None) -> Manifest:
 
     total = len(params.inputs)
     for i, inp in enumerate(params.inputs):
+        progress = None
         if on_progress is not None:
-            on_progress(i, total, inp.name)
-        ctx = RunContext(run_id=run_id, params=params, manifest=manifest, input=inp)
+            def progress(stage, done, n, _i=i, _name=inp.name):
+                on_progress(_i, total, _name, stage, done, n)
+        ctx = RunContext(
+            run_id=run_id, params=params, manifest=manifest, input=inp,
+            progress=progress,
+        )
         _run_pair(ctx)
-    if on_progress is not None:
-        on_progress(total, total, None)
 
     print(f"manifest: {manifest.path}")
     print(f"metrics:  {params.metrics_csv}")

@@ -26,11 +26,13 @@ class LoadDB(Step):
         # `with db:` keeps one SQLite connection open for the whole scan;
         # without it ASE reconnects for every row (the dominant load cost).
         with db:
-            for row in db.select():
+            total = db.count()
+            for n, row in enumerate(db.select(), start=1):
                 atoms = row.toatoms()
                 positions = torch.tensor(atoms.positions, dtype=torch.float32)
                 atom_types = torch.tensor([encoder[s] for s in atoms.get_chemical_symbols()])
                 molecules.append((positions, atom_types))
                 source_ids.append(row.id)
+                ctx.tick("load_db", n, total)
 
         return {"molecules": molecules, "source_ids": source_ids}

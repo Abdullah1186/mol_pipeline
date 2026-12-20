@@ -19,8 +19,11 @@ from pathlib import Path
 
 UPLOADS_ROOT = Path(".uploads")  # repo-local, gitignored
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
+from ase.data import atomic_masses, atomic_numbers
+from ase.db import connect
 
 from pipelines.config import FilterFlags, Input, Params
 from pipelines.quick import generate_raw_jsons
@@ -62,6 +65,82 @@ def _wipe_session() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Progress bar
+# ---------------------------------------------------------------------------
+# Rough share of per-file time spent in each long step (from profiling).
+# Used to turn per-step (done / total) ticks into one smooth overall bar.
+_UPLOAD_WEIGHTS = {"load_db": 1.0}
+_FILTER_WEIGHTS = {"load_db": 0.15, "evaluate": 0.60, "write_db": 0.25}
+
+
+def _mol_count(path) -> int:
+    try:
+        return connect(str(path)).count()
+    except Exception:
+        return 0
+
+
+@st.cache_data(show_spinner=False)
+def _dataset_summary(ecomp_path: str, mtime: float) -> dict:
+    """Molecule count, mean atom count and mean molecular weight for one
+    ecomp.json. Cached on (path, mtime) so reruns don't re-parse the file."""
+    data = json.loads(Path(ecomp_path).read_text())[:-1]  # drop trailing total
+    n = len(data)
+    if not n:
+        return {"molecules": 0, "mean_atoms": 0.0, "mean_mw": 0.0}
+    atoms = sum(sum(m.values()) for m in data)
+    mw = sum(
+        atomic_masses[atomic_numbers[sym]] * c for m in data for sym, c in m.items()
+    )
+    return {"molecules": n, "mean_atoms": atoms / n, "mean_mw": mw / n}
+
+
+class _ProgressBar:
+    """One st.progress bar spanning several files.
+
+    Each file counts in proportion to its molecule count; within a file,
+    each stage counts by its weight.
+    """
+
+    def __init__(self, verb: str, names: list[str], sizes: list[int],
+                 weights: dict[str, float]):
+        self.verb = verb
+        self.names = names
+        self.weights = weights
+        self.stages = list(weights)
+        total = sum(sizes)
+        # Each file's share of the whole job (equal shares if counts unknown).
+        self.shares = [s / total if total else 1 / len(sizes) for s in sizes]
+        self.offsets = [sum(self.shares[:i]) for i in range(len(sizes))]
+        self._last_pct = -1
+        self._last_file = -1
+        self.bar = st.progress(0.0, text=f"{verb}…")
+
+    def update(self, file_idx: int, stage: str, done: int, total: int) -> None:
+        if stage not in self.weights:
+            return
+        i = self.stages.index(stage)
+        within = sum(self.weights[s] for s in self.stages[:i])
+        within += self.weights[stage] * (done / total if total else 1.0)
+        frac = min(self.offsets[file_idx] + self.shares[file_idx] * within, 1.0)
+
+        # Only redraw when the whole-percent value or the current file changes
+        # (the latter so a tiny file's name still shows in the label).
+        pct = int(frac * 100)
+        if pct == self._last_pct and file_idx == self._last_file:
+            return
+        self._last_pct = pct
+        self._last_file = file_idx
+        self.bar.progress(frac, text=(
+            f"{self.verb} **{self.names[file_idx]}** "
+            f"({file_idx + 1}/{len(self.names)}) · {pct}%"
+        ))
+
+    def empty(self) -> None:
+        self.bar.empty()
+
+
+# ---------------------------------------------------------------------------
 # Auto-gen for any (fname, dataset, name) combo lacking raw JSONs.
 # Runs before the sidebar so the dataset multiselect can see fresh labels.
 # ---------------------------------------------------------------------------
@@ -72,8 +151,12 @@ if st.session_state.rows:
         if (fname, row["dataset"], row["name"]) not in st.session_state.raw_jsons
     ]
     if _todo:
-        _ptext = st.empty()
-        _pbar = st.progress(0)
+        _pbar = _ProgressBar(
+            "Preparing",
+            [row["name"] for _, row in _todo],
+            [_mol_count(row["path"]) for _, row in _todo],
+            _UPLOAD_WEIGHTS,
+        )
         for _i, (_fname, _row) in enumerate(_todo):
             _combo = (_fname, _row["dataset"], _row["name"])
             for _stale in [k for k in st.session_state.raw_jsons if k[0] == _fname]:
@@ -81,16 +164,12 @@ if st.session_state.rows:
                 if _old["smiles"] is not None:
                     _old["smiles"].unlink(missing_ok=True)
                 _old["ecomp"].unlink(missing_ok=True)
-            _ptext.caption(
-                f"Preparing raw JSONs for **{_row['name']}** ({_i + 1}/{len(_todo)})…"
-            )
             _smi, _eco = generate_raw_jsons(
                 Input(path=str(_row["path"]), dataset=_row["dataset"], name=_row["name"]),
                 _raw_dir,
+                on_progress=lambda stage, done, total, _i=_i: _pbar.update(_i, stage, done, total),
             )
             st.session_state.raw_jsons[_combo] = {"smiles": _smi, "ecomp": _eco}
-            _pbar.progress((_i + 1) / len(_todo))
-        _ptext.empty()
         _pbar.empty()
         # Rerun so the dashboard + sidebar multiselect pick up the fresh
         # entries immediately — without this, the user has to toggle a
@@ -128,7 +207,7 @@ with st.sidebar:
     st.markdown("### Session")
     st.caption(f"id: `{st.session_state.session_id}`")
     st.caption(f"dir: `{st.session_state.session_dir}`")
-    if st.button("Clear uploads", use_container_width=True):
+    if st.button("Clear uploads", width="stretch"):
         _wipe_session()
         st.rerun()
 
@@ -152,18 +231,18 @@ with st.sidebar:
         st.caption("Preparing uploads — plots unlock when ready.")
     elif not ecomp_options:
         st.caption("Drop a .db file to enable.")
-    # All checkboxes start unticked and stay disabled until uploads are done.
+    # All plots start enabled; checkboxes stay disabled until uploads are done.
     show_bar = st.checkbox(
         "Average atom proportion (bar)",
-        value=False, disabled=_plot_controls_disabled, key="dash_show_bar",
+        value=True, disabled=_plot_controls_disabled, key="dash_show_bar",
     )
     show_elem = st.checkbox(
         "Element distribution",
-        value=False, disabled=_plot_controls_disabled, key="dash_show_elem",
+        value=True, disabled=_plot_controls_disabled, key="dash_show_elem",
     )
     show_atoms_wt = st.checkbox(
         "Atom count & molecular weight",
-        value=False, disabled=_plot_controls_disabled, key="dash_show_atoms_wt",
+        value=True, disabled=_plot_controls_disabled, key="dash_show_atoms_wt",
     )
 
     st.markdown("### Datasets to compare")
@@ -205,7 +284,7 @@ with st.sidebar:
         st.markdown("### Atom/weight plot")
         atoms_wt_which = st.radio(
             "Quantity", ["Atom count", "Molecular weight", "Both"],
-            key="dash_aw_which",
+            index=2, key="dash_aw_which",
         )
 
 
@@ -315,16 +394,17 @@ with tab_filter:
             metrics_csv=str(run_dir / "molecular_metrics.csv"),
             artifacts_dir=str(run_dir / "artifacts"),
         )
-        _rtext = st.empty()
-        _rbar = st.progress(0)
+        _rbar = _ProgressBar(
+            "Filtering",
+            [inp.name for inp in params.inputs],
+            [_mol_count(inp.path) for inp in params.inputs],
+            _FILTER_WEIGHTS,
+        )
 
-        def _on_progress(i, total, name):
-            if name is not None:
-                _rtext.caption(f"Filtering **{name}** ({i + 1}/{total})…")
-            _rbar.progress(i / total if total else 0)
+        def _on_progress(i, n_files, name, stage, done, total):
+            _rbar.update(i, stage, done, total)
 
         manifest = run_pipeline(params, on_progress=_on_progress)
-        _rtext.empty()
         _rbar.empty()
         st.session_state.last_filter_run = {
             "csv_path": params.metrics_csv,
@@ -338,20 +418,24 @@ with tab_filter:
     if st.session_state.last_filter_run is not None:
         lr = st.session_state.last_filter_run
         with st.expander("Metrics CSV", expanded=True):
-            st.dataframe(pd.read_csv(lr["csv_path"]), use_container_width=True)
+            st.dataframe(pd.read_csv(lr["csv_path"]), width="stretch")
         with st.expander("Manifest (per-step lineage)"):
             m = json.loads(Path(lr["manifest_path"]).read_text())
             st.caption(
                 f"run_id={m['run_id']}  params_hash={m['params_hash']}  "
                 f"records={len(m['records'])}  filters={lr['filters_label']}"
             )
-            st.dataframe(pd.DataFrame(m["records"]), use_container_width=True)
+            st.dataframe(pd.DataFrame(m["records"]), width="stretch")
 
 
     # ---------------------------------------------------------------------------
-    # Dashboard: a 2-column grid of all plots the user enabled in the sidebar.
-    # Plots auto-render whenever any sidebar control changes.
+    # Dashboard: summary cards + a 2-column grid of the plots enabled in the
+    # sidebar. Plots auto-render whenever any sidebar control changes.
     # ---------------------------------------------------------------------------
+    # Every tile uses the same compact size so the grid lines up and the
+    # whole dashboard fits on (roughly) one screen.
+    _TILE_SIZE = (7.0, 4.0)
+
     def _download_fig(fig, filename: str, key: str) -> None:
         buf = io.BytesIO()
         fig.savefig(buf, format="png", dpi=150, bbox_inches="tight")
@@ -360,33 +444,30 @@ with tab_filter:
             file_name=filename, mime="image/png", key=key,
         )
 
+    def _show(title: str, fig, filename: str, key: str) -> None:
+        st.markdown(f"**{title}**")
+        fig.set_size_inches(*_TILE_SIZE)
+        fig.tight_layout()
+        st.pyplot(fig, width="stretch")
+        _download_fig(fig, filename, key)
+        plt.close(fig)  # free memory: Streamlit reruns build fresh figures
 
     def _render_bar() -> None:
-        st.markdown("**Average atom proportion**")
-        fig = bar_average_proportion(picked_series)
-        st.pyplot(fig, use_container_width=True)
-        _download_fig(fig, "ecomp_bar.png", "dl_bar")
-
+        _show("Average atom proportion", bar_average_proportion(picked_series),
+              "ecomp_bar.png", "dl_bar")
 
     def _render_element() -> None:
-        st.markdown(f"**Element distribution — {element_sym}**")
-        fig = element_distribution(picked_series, element_sym, style=element_style)
-        st.pyplot(fig, use_container_width=True)
-        _download_fig(fig, f"element_dist_{element_sym}.png", "dl_el")
-
+        _show(f"Element distribution — {element_sym}",
+              element_distribution(picked_series, element_sym, style=element_style),
+              f"element_dist_{element_sym}.png", "dl_el")
 
     def _render_atom_count() -> None:
-        st.markdown("**Atom count per molecule**")
-        fig = atom_count_distribution(picked_series)
-        st.pyplot(fig, use_container_width=True)
-        _download_fig(fig, "atom_count_kde.png", "dl_atoms")
-
+        _show("Atom count per molecule", atom_count_distribution(picked_series),
+              "atom_count_kde.png", "dl_atoms")
 
     def _render_weight() -> None:
-        st.markdown("**Molecular weight (g/mol)**")
-        fig = weight_distribution(picked_series)
-        st.pyplot(fig, use_container_width=True)
-        _download_fig(fig, "molecular_weight_kde.png", "dl_weight")
+        _show("Molecular weight (g/mol)", weight_distribution(picked_series),
+              "molecular_weight_kde.png", "dl_weight")
 
 
     # Build the list of (title, render_fn) pairs the user has asked for.
@@ -418,13 +499,36 @@ with tab_dashboard:
         st.caption("Drop at least one .db file in the **Upload** tab to populate the dashboard.")
     elif not picked_series:
         st.caption("Pick at least one dataset in the sidebar.")
-    elif not _tiles:
-        st.caption("Enable at least one plot in the sidebar.")
     else:
-        # One tile per row — plots are large enough that side-by-side cramps
-        # them. The user can shrink/zoom via browser if needed.
-        for render in _tiles:
-            with st.container(border=True):
-                render()
+        # --- Summary cards: one per picked dataset, 4 per row -------------
+        _CARDS_PER_ROW = 4
+        for _start in range(0, len(picked_series), _CARDS_PER_ROW):
+            _cols = st.columns(_CARDS_PER_ROW)
+            for _col, (_lab, _path) in zip(_cols, picked_series[_start:_start + _CARDS_PER_ROW]):
+                _sm = _dataset_summary(_path, Path(_path).stat().st_mtime)
+                # Filtered sets: show how much of the raw set survived.
+                _delta = None
+                _raw_lab = _lab.split("_filtered_")[0] + "_raw"
+                if "_filtered_" in _lab and _raw_lab in ecomp_options:
+                    _raw_n = _dataset_summary(
+                        ecomp_options[_raw_lab],
+                        Path(ecomp_options[_raw_lab]).stat().st_mtime,
+                    )["molecules"]
+                    if _raw_n:
+                        _delta = f"{_sm['molecules'] / _raw_n:.0%} of raw kept"
+                with _col.container(border=True):
+                    st.metric(_lab, f"{_sm['molecules']:,} mols", delta=_delta,
+                              delta_color="off")
+                    st.caption(
+                        f"avg {_sm['mean_atoms']:.1f} atoms · "
+                        f"avg {_sm['mean_mw']:.1f} g/mol"
+                    )
 
-
+        # --- Plot grid: 2 tiles per row ----------------------------------
+        if not _tiles:
+            st.caption("Enable at least one plot in the sidebar.")
+        for _start in range(0, len(_tiles), 2):
+            _cols = st.columns(2)
+            for _col, render in zip(_cols, _tiles[_start:_start + 2]):
+                with _col.container(border=True):
+                    render()

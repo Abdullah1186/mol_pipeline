@@ -43,7 +43,7 @@ class Evaluate(Step):
         # the molecule is invalid. This replaces TWO independent RDKit passes
         # the old code made (one here, one inside BasicMolecularMetrics.evaluate).
         db_smiles: list[str | None] = []
-        for positions, atom_types in molecules:
+        for k, (positions, atom_types) in enumerate(molecules, start=1):
             mol = build_molecule(positions, atom_types, info)
             smi = mol2smiles(mol)
             if smi is not None:
@@ -51,6 +51,7 @@ class Evaluate(Step):
                 largest = max(frags, default=mol, key=lambda m: m.GetNumAtoms())
                 smi = mol2smiles(largest)
             db_smiles.append(smi)
+            ctx.tick("evaluate", k, n)
 
         is_valid: list[bool] = [s is not None for s in db_smiles]
         valid_count = sum(is_valid)

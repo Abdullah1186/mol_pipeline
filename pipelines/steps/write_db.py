@@ -21,7 +21,12 @@ class WriteDB(Step):
     inputs = ("kept_source_ids",)
     outputs = ("output_path",)
 
-    def run(self, ctx: RunContext, *, kept_source_ids, **_: Any) -> dict[str, Any]:
+    def run(
+        self, ctx: RunContext, *, kept_source_ids,
+        n_source_rows: int | None = None, **_: Any,
+    ) -> dict[str, Any]:
+        """n_source_rows: optional row count of the source DB (LoadDB already
+        knows it), used only for progress reporting; counted here if absent."""
         if not kept_source_ids:
             return {"output_path": None}
 
@@ -40,8 +45,10 @@ class WriteDB(Step):
         # loop (ASE otherwise reconnects per row) and commits dst once.
         kept = set(kept_source_ids)
         with src, dst:
-            for row in src.select():
+            total = n_source_rows if n_source_rows is not None else src.count()
+            for n, row in enumerate(src.select(), start=1):
                 if row.id in kept:
                     dst.write(row.toatoms())
+                ctx.tick("write_db", n, total)
 
         return {"output_path": str(out_path)}
