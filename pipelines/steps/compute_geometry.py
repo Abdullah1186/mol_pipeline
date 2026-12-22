@@ -210,13 +210,48 @@ def bond_rows(positions, atom_types, info, mol_index: int) -> list[dict]:
     return rows
 
 
+def to_payload(molecules):
+    """torch tensors -> numpy, for sending to a pool worker.
+
+    Pickling a torch tensor does not copy its bytes: torch's reducer
+    moves the storage into a shared-memory segment and sends a handle.
+    One segment per tensor, two tensors per molecule, so a 20,000
+    molecule set asks /dev/shm for 40,000 segments. Docker gives a
+    container 64 MB of /dev/shm by default, and the run dies with
+
+        RuntimeError: unable to write to file </torch_117_...>:
+        No space left on device (28)
+
+    macOS does not share tensors this way, which is why this only ever
+    appeared once deployed. Plain Python lists pickle as bytes and touch
+    no shared memory, so convert at the boundary and convert back inside
+    the worker. Lists rather than numpy arrays because `tensor.numpy()`
+    raises when torch and numpy are built against different major
+    versions, which is true of at least one environment this runs in.
+    Molecules here are tens of atoms, so the conversion is cheap.
+    """
+    return [(p.tolist(), a.tolist()) for p, a in molecules]
+
+
+def from_payload(payload):
+    """lists -> torch, inside the worker. build_molecule and
+    build_xae_molecule both want tensors, with the same dtypes LoadDB
+    produced: float32 coordinates, int64 atom types."""
+    return [
+        (torch.tensor(p, dtype=torch.float32), torch.tensor(a, dtype=torch.long))
+        for p, a in payload
+    ]
+
+
 def geometry_for_chunk(task) -> list[dict]:
     """Measure one chunk of molecules. Module level so a pool can pickle it.
 
-    task = (dataset, start_index, [(positions, atom_types), ...])
+    task = (dataset, start_index, [(positions, atom_types), ...]) with
+    the arrays as plain lists — see to_payload for why not tensors.
     Returns one dict per molecule, in the order given.
     """
-    dataset, start, molecules = task
+    dataset, start, payload = task
+    molecules = from_payload(payload)
     info = info_for(dataset)
 
     out = []
@@ -340,7 +375,8 @@ class ComputeGeometry(Step):
         energy_check = getattr(ctx.params, "geometry_energy_check", False)
         config = pb_config(energy_check)
         tasks = [
-            (ctx.input.dataset, start, molecules[start:start + CHUNK])
+            (ctx.input.dataset, start,
+             to_payload(molecules[start:start + CHUNK]))
             for start in range(0, n, CHUNK)
         ]
 

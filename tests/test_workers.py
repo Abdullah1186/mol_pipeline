@@ -138,6 +138,48 @@ class PoolSizeTest(unittest.TestCase):
             self.assertGreater(workers.pool_size(250), 1)  # fingerprint
 
 
+class PoolPayloadTest(unittest.TestCase):
+    """Nothing sent to a worker may be a torch tensor.
+
+    Pickling a tensor hands over a /dev/shm handle rather than bytes.
+    A container gets 64 MB of /dev/shm by default, and 20,000 molecules
+    is 40,000 segments, so the run dies with "No space left on device".
+    This passes on macOS whatever the code does — macOS does not share
+    tensors that way — so the assertion is on the payload's type, not on
+    whether a pool happens to survive here.
+    """
+
+    def test_payload_contains_no_tensors(self):
+        import torch
+        from pipelines.steps.compute_geometry import to_payload, from_payload
+
+        mols = [(torch.randn(4, 3), torch.tensor([1, 2, 3, 4])) for _ in range(5)]
+        payload = to_payload(mols)
+        for positions, atom_types in payload:
+            self.assertNotIsInstance(positions, torch.Tensor)
+            self.assertNotIsInstance(atom_types, torch.Tensor)
+
+        back = from_payload(payload)
+        self.assertEqual(len(back), len(mols))
+        for (p0, a0), (p1, a1) in zip(mols, back):
+            self.assertTrue(torch.allclose(p0, p1))
+            self.assertTrue(torch.equal(a0, a1))
+            # LoadDB's dtypes must survive the trip.
+            self.assertEqual(p1.dtype, torch.float32)
+            self.assertEqual(a1.dtype, torch.int64)
+
+    def test_tasks_built_for_the_pool_are_tensor_free(self):
+        """The real task list, as ComputeGeometry builds it."""
+        import torch
+        from pipelines.steps.compute_geometry import to_payload
+
+        mols = [(torch.randn(4, 3), torch.tensor([1, 2, 3, 4])) for _ in range(5)]
+        task = ("qm9", 0, to_payload(mols))
+        flat = [x for pair in task[2] for x in pair]
+        self.assertTrue(flat)
+        self.assertFalse([x for x in flat if isinstance(x, torch.Tensor)])
+
+
 class StepsUseItTest(unittest.TestCase):
     """The steps must not call Pool() bare again."""
 
