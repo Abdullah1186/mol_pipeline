@@ -14,6 +14,7 @@ import io
 import json
 import shutil
 import tempfile
+import threading
 import uuid
 from pathlib import Path
 
@@ -168,6 +169,7 @@ if st.session_state.rows:
                 if _old["smiles"] is not None:
                     _old["smiles"].unlink(missing_ok=True)
                 _old["ecomp"].unlink(missing_ok=True)
+                Path(str(_old["ecomp"]).replace(".ecomp.json", ".smiles.json")).unlink(missing_ok=True)
             _smi, _eco = generate_raw_jsons(
                 Input(path=str(_row["path"]), dataset=_row["dataset"], name=_row["name"]),
                 _raw_dir,
@@ -207,6 +209,73 @@ def _raw_combo(label: str):
         if f"{combo[2]}_raw" == label:
             return combo
     return None
+
+
+# ---------------------------------------------------------------------------
+# SMILES generation for raw uploads, in background threads.
+# Streamlit aborts the script on every widget click, so doing the RDKit pass
+# inline meant any click mid-run threw the work away and started again. A
+# thread outlives reruns; the script only starts jobs and polls them.
+# ---------------------------------------------------------------------------
+_SMILES_WEIGHTS = {"load_db": 0.25, "smiles": 0.75}  # from profiling
+
+
+@st.cache_resource
+def _smiles_jobs() -> dict:
+    """Process-wide {smiles_path: job}. job = {stage, done, total, error}."""
+    return {}
+
+
+def _smiles_job_run(job: dict, inp: Input, target: Path) -> None:
+    # Work in a scratch dir: generate_raw_jsons also rewrites the ecomp.json,
+    # and the dashboard may be reading the real one at the same time.
+    work = target.parent / f"_smiles_tmp_{target.stem}"
+    try:
+        def _progress(stage, done, total):
+            job.update(stage=stage, done=done, total=total)
+        smi, _ = generate_raw_jsons(inp, work, include_smiles=True,
+                                    on_progress=_progress)
+        smi.replace(target)
+    except Exception as e:  # surfaced in the UI
+        job["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        job["finished"] = True
+
+
+def _ensure_smiles(labels: list[str]) -> list[tuple[str, dict]]:
+    """Start (once) a job for each raw label without SMILES. Returns the
+    (label, job) pairs still running or failed."""
+    jobs = _smiles_jobs()
+    pending = []
+    for lab in labels:
+        if _smiles_path(lab) is not None:
+            continue
+        combo = _raw_combo(lab)
+        if combo is None:
+            continue
+        row = st.session_state.rows[combo[0]]
+        target = Path(ecomp_options[lab].replace(".ecomp.json", ".smiles.json"))
+        job = jobs.get(str(target))
+        if job is None or (job.get("finished") and not job.get("error")
+                           and not target.exists()):
+            job = {"stage": "load_db", "done": 0, "total": 0}
+            jobs[str(target)] = job
+            inp = Input(path=str(row["path"]), dataset=row["dataset"], name=row["name"])
+            threading.Thread(target=_smiles_job_run, args=(job, inp, target),
+                             daemon=True).start()
+        pending.append((lab, job))
+    return pending
+
+
+def _job_fraction(job: dict) -> float:
+    stages = list(_SMILES_WEIGHTS)
+    stage = job.get("stage", "load_db")
+    i = stages.index(stage) if stage in stages else 0
+    frac = sum(_SMILES_WEIGHTS[s] for s in stages[:i])
+    if job.get("total"):
+        frac += _SMILES_WEIGHTS[stages[i]] * job["done"] / job["total"]
+    return min(frac, 1.0)
 
 # True when at least one dropped file hasn't had its raw JSONs generated yet.
 # Used to disable plot controls so the user can't tweak settings that would
@@ -404,6 +473,7 @@ with tab_upload:
                     if paths["smiles"] is not None:
                         paths["smiles"].unlink(missing_ok=True)
                     paths["ecomp"].unlink(missing_ok=True)
+                    Path(str(paths["ecomp"]).replace(".ecomp.json", ".smiles.json")).unlink(missing_ok=True)
                 del st.session_state.rows[fname]
                 if not st.session_state.rows:
                     _wipe_session()
@@ -577,11 +647,16 @@ with tab_filter:
             _tiles.append(_render_atom_count)
         if atoms_wt_which in ("Molecular weight", "Both"):
             _tiles.append(_render_weight)
-    if show_fg and picked_series and fg_smarts:
-        _tiles.append(_render_fg)
-    if show_misc and picked_series:
-        _tiles.append(_render_rings)
-        _tiles.append(_render_ihd)
+    _smiles_pending = (
+        _ensure_smiles([lab for lab, _ in picked_series])
+        if (show_fg or show_misc) and picked_series else []
+    )
+    if not _smiles_pending:
+        if show_fg and picked_series and fg_smarts:
+            _tiles.append(_render_fg)
+        if show_misc and picked_series:
+            _tiles.append(_render_rings)
+            _tiles.append(_render_ihd)
 
 
 with tab_dashboard:
@@ -625,31 +700,28 @@ with tab_dashboard:
                         f"avg {_sm['mean_mw']:.1f} g/mol"
                     )
 
-        # --- SMILES for raw datasets, generated on first use ------------
-        if (show_fg or show_misc):
-            _need = [
-                (lab, _raw_combo(lab)) for lab, _ in picked_series
-                if _smiles_path(lab) is None and _raw_combo(lab) is not None
-            ]
-            if _need:
-                _sbar = _ProgressBar(
-                    "Generating SMILES for",
-                    [c[2] for _, c in _need],
-                    [_mol_count(st.session_state.rows[c[0]]["path"]) for _, c in _need],
-                    _UPLOAD_WEIGHTS,
-                )
-                for _i, (_lab, _combo) in enumerate(_need):
-                    _row = st.session_state.rows[_combo[0]]
-                    _smi, _eco = generate_raw_jsons(
-                        Input(path=str(_row["path"]), dataset=_row["dataset"],
-                              name=_row["name"]),
-                        st.session_state.session_dir / "raw",
-                        include_smiles=True,
-                        on_progress=lambda stage, done, total, _i=_i:
-                            _sbar.update(_i, stage, done, total),
-                    )
-                    st.session_state.raw_jsons[_combo] = {"smiles": _smi, "ecomp": _eco}
-                _sbar.empty()
+        # --- SMILES progress for raw datasets (background jobs) ---------
+        if _smiles_pending:
+            @st.fragment(run_every=1.0)
+            def _smiles_progress() -> None:
+                jobs = _ensure_smiles([lab for lab, _ in picked_series])
+                if not jobs:
+                    st.rerun(scope="app")  # all done: render the tiles
+                with st.container(border=True):
+                    st.markdown("**Generating SMILES for functional group / ring plots**")
+                    st.caption("Runs in the background; other plots stay usable.")
+                    for lab, job in jobs:
+                        if job.get("error"):
+                            st.error(f"{lab}: {job['error']}")
+                            continue
+                        f = _job_fraction(job)
+                        what = ("Loading" if job.get("stage") == "load_db"
+                                else "SMILES")
+                        st.progress(f, text=(
+                            f"**{lab}** · {what} {job.get('done', 0):,}"
+                            f"/{job.get('total', 0):,} · {f:.0%}"
+                        ))
+            _smiles_progress()
 
         # --- Plot grid: 2 tiles per row ----------------------------------
         if not _tiles:

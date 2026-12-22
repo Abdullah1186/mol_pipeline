@@ -63,11 +63,17 @@ class WriteJSONs(Step):
             if smiles is None:
                 # No cached SMILES — fall back to the RDKit pass.
                 smiles = []
-                for positions, atom_types in molecules:
+                total = len(molecules)
+                for n, (positions, atom_types) in enumerate(molecules, start=1):
                     mol = build_molecule(positions, atom_types, info)
                     smiles.append(mol2smiles(mol))
+                    ctx.tick("smiles", n, total)
             smiles_path = out_dir / f"{self._basename}.smiles.json"
-            smiles_path.write_text(json.dumps(smiles))
+            # Write-then-rename so an interrupted run never leaves a
+            # truncated file that looks finished.
+            tmp = smiles_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(smiles))
+            tmp.replace(smiles_path)
 
         # Per-molecule element counts + a running total. Cheap — no RDKit.
         all_ecomp: list[dict[str, int]] = []
