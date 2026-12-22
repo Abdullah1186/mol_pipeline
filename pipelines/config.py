@@ -67,6 +67,19 @@ class Params:
         return hashlib.sha256(blob).hexdigest()[:12]
 
 
+def dump_params(params: Params, path: str | Path) -> Path:
+    """Write `params` as YAML that `load_params` reads back unchanged.
+
+    The UI builds Params from widget state and has to hand them to a
+    worker process; this keeps the on-disk shape in one place next to the
+    loader instead of spelling it out at the call site.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(asdict(params), sort_keys=False))
+    return path
+
+
 def load_params(path: str | Path) -> Params:
     with open(path) as f:
         raw = yaml.safe_load(f)

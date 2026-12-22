@@ -27,10 +27,9 @@ import streamlit as st
 from ase.data import atomic_masses, atomic_numbers
 from ase.db import connect
 
-from pipelines.config import FilterFlags, Input, Params
+from pipelines.config import FilterFlags, Input, Params, dump_params
 from pipelines.jobs import read_state
 from pipelines.quick import generate_raw_jsons
-from pipelines.runner import run as run_pipeline
 from plots.atoms_weight import atom_count_distribution, weight_distribution
 from plots.ecomp_bar import bar_average_proportion
 from plots.element_dist import _available_elements, element_distribution
@@ -60,6 +59,10 @@ if "raw_jsons" not in st.session_state:
     st.session_state.raw_jsons = {}
 if "last_filter_run" not in st.session_state:
     st.session_state.last_filter_run = None   # dict: csv_path, manifest_path, output_dir
+if "filter_job" not in st.session_state:
+    st.session_state.filter_job = None        # dict while a pipeline run is in flight
+if "last_filter_error" not in st.session_state:
+    st.session_state.last_filter_error = None
 
 
 def _wipe_session() -> None:
@@ -69,6 +72,8 @@ def _wipe_session() -> None:
     st.session_state.rows = {}
     st.session_state.raw_jsons = {}
     st.session_state.last_filter_run = None
+    st.session_state.filter_job = None
+    st.session_state.last_filter_error = None
 
 
 # ---------------------------------------------------------------------------
@@ -266,6 +271,51 @@ def _job_snapshot(entry: dict) -> dict:
     entry["state"].unlink(missing_ok=True)
     if not snap.get("error"):
         entry["log"].unlink(missing_ok=True)  # keep the log of a failure
+    return snap
+
+
+@st.cache_resource
+def _filter_jobs() -> dict:
+    """Process-wide {run_dir: {"proc", "state", "log"}} for pipeline runs."""
+    return {}
+
+
+def _start_filter_job(params: Params, run_dir: Path) -> dict:
+    """Launch `python -m pipelines.jobs run` for `params`. Returns the
+    session-state record describing the running job."""
+    params_path = dump_params(params, run_dir / "params.yaml")
+    state = run_dir / "run.state.json"
+    log = run_dir / "run.log"
+    with open(log, "wb") as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pipelines.jobs", "run",
+             str(params_path), str(state)],
+            cwd=_REPO_DIR, stdin=subprocess.DEVNULL,
+            stdout=err, stderr=err,
+        )
+    _filter_jobs()[str(run_dir)] = {"proc": proc, "state": state, "log": log}
+    return {
+        "run_dir": str(run_dir),
+        "csv_path": params.metrics_csv,
+        "filters_label": params.filters.applied_label(),
+        "names": [inp.name for inp in params.inputs],
+        "sizes": [_mol_count(inp.path) for inp in params.inputs],
+    }
+
+
+def _filter_job_snapshot(job: dict) -> dict:
+    """State of the running filter job; adds `error` if the worker died
+    without reporting one itself."""
+    entry = _filter_jobs().get(job["run_dir"])
+    if entry is None:  # server restarted out from under the session
+        return {"finished": True, "error": "job lost (app restarted)"}
+    code = entry["proc"].poll()
+    snap = read_state(entry["state"])  # read after poll(): final if exited
+    if code is not None and not snap.get("finished"):
+        tail = entry["log"].read_text(errors="replace").strip().splitlines()[-1:]
+        snap.update(finished=True, error=(
+            f"worker exited unexpectedly (code {code})"
+            + (f": {tail[0]}" if tail else "")))
     return snap
 
 
@@ -517,7 +567,8 @@ with tab_filter:
     # Filter flags come from the sidebar.
     # ---------------------------------------------------------------------------
     st.subheader("3. Run filter pipeline")
-    filter_run_disabled = not st.session_state.rows
+    filter_run_disabled = (not st.session_state.rows
+                           or st.session_state.filter_job is not None)
     if filter_run_disabled:
         st.caption("Drop at least one file in the **Upload** tab to enable.")
     else:
@@ -541,26 +592,39 @@ with tab_filter:
             metrics_csv=str(run_dir / "molecular_metrics.csv"),
             artifacts_dir=str(run_dir / "artifacts"),
         )
-        _rbar = _ProgressBar(
-            "Filtering",
-            [inp.name for inp in params.inputs],
-            [_mol_count(inp.path) for inp in params.inputs],
-            _FILTER_WEIGHTS,
-        )
+        st.session_state.last_filter_error = None
+        st.session_state.filter_job = _start_filter_job(params, run_dir)
+        st.rerun()
 
-        def _on_progress(i, n_files, name, stage, done, total):
-            _rbar.update(i, stage, done, total)
+    # A run in flight: poll its state file once a second. The work is in
+    # another process, so clicking around the dashboard can't disturb it.
+    if st.session_state.filter_job is not None:
+        @st.fragment(run_every=1.0)
+        def _filter_progress() -> None:
+            job = st.session_state.filter_job
+            if job is None:
+                return
+            snap = _filter_job_snapshot(job)
+            if snap.get("finished"):
+                st.session_state.filter_job = None
+                if snap.get("error"):
+                    st.session_state.last_filter_error = snap["error"]
+                else:
+                    st.session_state.last_filter_run = {
+                        "csv_path": job["csv_path"],
+                        "manifest_path": snap.get("manifest_path", ""),
+                        "output_dir": job["run_dir"],
+                        "filters_label": job["filters_label"],
+                    }
+                st.rerun(scope="app")  # pick up the new filtered JSONs
+            bar = _ProgressBar("Filtering", job["names"], job["sizes"],
+                               _FILTER_WEIGHTS)
+            bar.update(snap.get("file_idx", 0), snap.get("stage", "load_db"),
+                       snap.get("done", 0), snap.get("total", 0))
+        _filter_progress()
 
-        manifest = run_pipeline(params, on_progress=_on_progress)
-        _rbar.empty()
-        st.session_state.last_filter_run = {
-            "csv_path": params.metrics_csv,
-            "manifest_path": str(manifest.path),
-            "output_dir": str(run_dir),
-            "filters_label": filters_selected.applied_label(),
-        }
-        st.success("Filter done.")
-        st.rerun()  # pick up the new filtered JSONs into ecomp_options
+    if st.session_state.last_filter_error:
+        st.error(f"Filter run failed — {st.session_state.last_filter_error}")
 
     if st.session_state.last_filter_run is not None:
         lr = st.session_state.last_filter_run
