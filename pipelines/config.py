@@ -55,12 +55,33 @@ class Input:
 
 
 @dataclass(frozen=True)
+class Reference:
+    """Reference set novelty is measured against.
+
+    - path:               an ASE .db, or a *.smiles.json written by an
+                          earlier run (cheaper: no re-parse of the DB)
+    - dataset:            which atom encoder to use when path is a .db
+    - tanimoto_threshold: at or above this, a molecule counts as a
+                          near-duplicate of the reference
+    - max_molecules:      cap on reference molecules used for the
+                          Tanimoto scan, subsampled with a fixed seed;
+                          None means use all of them
+    """
+    path: str
+    dataset: str = "qm9"
+    tanimoto_threshold: float = 0.9
+    max_molecules: int | None = 20000
+
+
+@dataclass(frozen=True)
 class Params:
     filters: FilterFlags
     inputs: tuple[Input, ...]
     output_dir: str
     metrics_csv: str
     artifacts_dir: str
+    reference: Reference | None = None   # None -> novelty fields stay 0
+    geometry: bool = True                # the slow step; off for quick runs
 
     def hash(self) -> str:
         blob = json.dumps(asdict(self), sort_keys=True).encode()
@@ -88,6 +109,14 @@ def load_params(path: str | Path) -> Params:
         for i in raw["inputs"]
     )
     f = raw.get("filters", {})
+    r = raw.get("reference") or None
+    reference = Reference(
+        path=str(r["path"]),
+        dataset=str(r.get("dataset", "qm9")),
+        tanimoto_threshold=float(r.get("tanimoto_threshold", 0.9)),
+        max_molecules=(None if r.get("max_molecules", 20000) is None
+                       else int(r.get("max_molecules", 20000))),
+    ) if r else None
     return Params(
         filters=FilterFlags(
             valid=bool(f.get("valid", True)),
@@ -98,4 +127,6 @@ def load_params(path: str | Path) -> Params:
         output_dir=str(raw["output_dir"]),
         metrics_csv=str(raw["metrics_csv"]),
         artifacts_dir=str(raw["artifacts_dir"]),
+        reference=reference,
+        geometry=bool(raw.get("geometry", True)),
     )

@@ -3,7 +3,9 @@
 What the runner does per input:
   1. load_db                              -> molecules, source_ids
   2. scan_odd_e_before(molecules)         -> odd_before
-  3. evaluate(molecules, source_ids)      -> V/U/N + is_valid + is_unique
+  3. evaluate(molecules, source_ids)      -> V/U + is_valid + is_unique
+  3b. fingerprint(db_smiles)              -> fingerprints (ECFP4)
+  3c. novelty(...)                        -> is_novel, novelty, tanimoto
   4. apply_filters(...)                   -> kept_molecules, kept_source_ids
   5. scan_odd_e_after(kept_molecules)     -> odd_after (in final kept set)
   6. write_db(kept_source_ids)            -> output_path
@@ -23,7 +25,9 @@ from .context import RunContext
 from .manifest import Manifest, new_run_id
 from .steps.apply_filters import ApplyFilters
 from .steps.evaluate import Evaluate
+from .steps.fingerprint import Fingerprint
 from .steps.load_db import LoadDB
+from .steps.novelty import Novelty
 from .steps.scan_odd_e import ScanOddE
 from .steps.write_db import WriteDB
 from .steps.write_jsons import WriteJSONs
@@ -47,7 +51,17 @@ def _run_pair(ctx: RunContext) -> None:
         ctx, molecules=bag["molecules"], source_ids=bag["source_ids"]
     ))
 
-    # 3b. smiles + ecomp JSONs for the raw molecule set — reuses the SMILES
+    # 3b. ECFP4 per molecule, consumed by Novelty's near-duplicate scan
+    bag.update(Fingerprint().execute(ctx, db_smiles=bag["db_smiles"]))
+
+    # 3c. novelty against the configured reference set (all-zero without one)
+    bag.update(Novelty().execute(
+        ctx,
+        db_smiles=bag["db_smiles"], is_valid=bag["is_valid"],
+        is_unique=bag["is_unique"], fingerprints=bag["fingerprints"],
+    ))
+
+    # 3d. smiles + ecomp JSONs for the raw molecule set — reuses the SMILES
     # computed in Evaluate so no second RDKit pass.
     WriteJSONs("raw", basename=f"{ctx.input.name}_raw").execute(
         ctx, molecules=bag["molecules"], smiles=bag["db_smiles"],

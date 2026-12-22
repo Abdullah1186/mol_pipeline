@@ -19,6 +19,21 @@ inputs:
   - { path: /Users/abdullah/Dev/MChem_DGMs/analysis/Databases/GeoLDM_qm9.db,  dataset: qm9, name: GeoLDM_qm9 }
   - { path: /Users/abdullah/Dev/MChem_DGMs/analysis/Databases/JODO_qm9_raw.db, dataset: qm9, name: JODO_qm9 }
 
+# Reference set for novelty. Commented out = novelty stays 0 and the
+# metrics CSV matches baselines/ exactly (the parity gate).
+# `path` may be an ASE .db or a *.smiles.json from an earlier run; the
+# JSON is far cheaper (parsing QM9's 130k-molecule .db costs ~24 s).
+# max_molecules caps the near-duplicate scan — rates are only comparable
+# between runs that used the same cap.
+# reference:
+#   path: artifacts/cli/qm9_reference.smiles.json
+#   dataset: qm9
+#   tanimoto_threshold: 0.9
+#   max_molecules: 20000
+
+# Geometry is the slow step; set false for quick runs.
+geometry: true
+
 output_dir: artifacts/cli
 metrics_csv: artifacts/cli/molecular_metrics.csv
 artifacts_dir: artifacts

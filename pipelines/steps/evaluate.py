@@ -1,7 +1,8 @@
 """Evaluate: V/U/N measurement + per-molecule filter flags.
 
 Splits the old keep-set logic in two:
-  - measurement (validity / uniqueness / novelty) stays here and always runs
+  - measurement (validity / uniqueness) stays here and always runs;
+    novelty needs a reference set and lives in `steps/novelty.py`
   - per-molecule masks (`is_valid`, `is_unique`) are emitted as outputs so
     a downstream `ApplyFilters` step can AND user-selected criteria
 
@@ -29,8 +30,8 @@ class Evaluate(Step):
     name = "evaluate"
     inputs = ("molecules", "source_ids")
     outputs = (
-        "validity", "uniqueness", "novelty",
-        "valid_count", "unique_count", "novel_count",
+        "validity", "uniqueness",
+        "valid_count", "unique_count",
         "is_valid", "is_unique", "db_smiles",
     )
 
@@ -75,11 +76,6 @@ class Evaluate(Step):
         unique_count = len(survivors)
         uniqueness = unique_count / valid_count if valid_count else 0.0
 
-        # Novelty is not meaningful here (no reference SMILES set loaded) —
-        # keep the fields so write_metrics doesn't need to change.
-        novel_count = 0
-        novelty = 0.0
-
         # Match the print lines the old BasicMolecularMetrics.evaluate emitted
         # so terminal output stays recognisable.
         print(f"Validity over {n} molecules: {validity * 100:.2f}%")
@@ -90,10 +86,8 @@ class Evaluate(Step):
         return {
             "validity": validity,
             "uniqueness": uniqueness,
-            "novelty": novelty,
             "valid_count": valid_count,
             "unique_count": unique_count,
-            "novel_count": novel_count,
             "is_valid": is_valid,
             "is_unique": is_unique,
             "db_smiles": db_smiles,
