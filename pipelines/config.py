@@ -82,6 +82,10 @@ class Params:
     artifacts_dir: str
     reference: Reference | None = None   # None -> novelty fields stay 0
     geometry: bool = True                # the slow step; off for quick runs
+    # PoseBusters' internal_energy check generates 50 conformers per
+    # molecule: 94% of the geometry cost (161 vs 10 ms/mol) for one
+    # boolean that the continuous strain energy already covers.
+    geometry_energy_check: bool = False
 
     def hash(self) -> str:
         blob = json.dumps(asdict(self), sort_keys=True).encode()
@@ -129,4 +133,5 @@ def load_params(path: str | Path) -> Params:
         artifacts_dir=str(raw["artifacts_dir"]),
         reference=reference,
         geometry=bool(raw.get("geometry", True)),
+        geometry_energy_check=bool(raw.get("geometry_energy_check", False)),
     )

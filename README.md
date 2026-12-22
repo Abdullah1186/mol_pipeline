@@ -9,7 +9,11 @@ Python data pipeline and a Streamlit dashboard.
 Given one or more ASE `.db` files of generated molecules, the pipeline:
 
 - Scores each molecule for **Validity** (RDKit sanitisable), **Uniqueness**
-  (first-SMILES-wins), and **Novelty** (deferred).
+  (last-SMILES-wins), and **Novelty** against a configured reference set.
+- Measures **geometry**: PoseBusters' twelve structural checks, per-bond
+  deviation from reference lengths, aromatic-ring planarity, and MMFF
+  strain energy — each summarised with p5/p25/p50/p75/p95, not just a
+  mean, because these distributions are long-tailed.
 - Lets you keep any combination of Valid / Unique / Even-electron
   molecules.
 - Writes a filtered `.db`, a per-DB metrics CSV, and two JSON summaries
@@ -19,8 +23,26 @@ Given one or more ASE `.db` files of generated molecules, the pipeline:
   filters, plot composition, element distributions, atom counts and
   molecular weights across datasets.
 
-The dashboard plots read from `*.ecomp.json`, so comparing raw DBs is
-instant and doesn't need the full pipeline to have run.
+The dashboard plots read from `*.ecomp.json` and `*_geometry.json`, so
+comparing DBs is a file read rather than a pipeline re-run.
+
+## Installing as a library
+
+```bash
+pip install git+https://github.com/Abdullah1186/mol_pipeline
+```
+
+That pulls the pipeline and plotting code only. The Streamlit dashboard
+is scaffolding and its dependencies are an extra:
+
+```bash
+pip install "mol-pipeline[ui] @ git+https://github.com/Abdullah1186/mol_pipeline"
+```
+
+There is no `mol-pipeline` console script: `runner.main()` defaults to a
+relative params path that only exists inside a checkout. From a
+checkout use `python -m pipelines.runner`; as a library, call
+`pipelines.runner.run(params)`.
 
 ## Repo layout
 
@@ -32,27 +54,37 @@ pipelines/                The data pipeline (CLI-driven, library-usable)
   README.md               Vocabulary + extension guide — read this to learn the
                           Step / Catalog / Params / Manifest pattern
   params.yaml             Local CLI config (ignored by the deployed UI)
-  config.py               Params + FilterFlags dataclasses
+  config.py               Params + FilterFlags + Reference dataclasses
   catalog.py              Output filename rules
   context.py              RunContext
   manifest.py             Per-run lineage record (artifacts/<run_id>/manifest.json)
   runner.py               Builds + executes the step list per input
   quick.py                One-shot "load → write raw JSON" helper used by the UI
   datasets.py             qm9/drugs atom encoder + atomic-number helpers
+  jobs.py                 Subprocess workers (no Streamlit imports, ever):
+                          `python -m pipelines.jobs smiles|run ...`
+  reference.py            Cached reference-SMILES / fingerprint loader
   steps/
     base.py               Step ABC: declared inputs/outputs, timed execute()
     load_db.py            ASE .db → list[(positions, atom_types)]
     scan_odd_e.py         Count odd-electron molecules
     evaluate.py           SMILES + V/U measurement, per-mol flags, cached SMILES
+    fingerprint.py        ECFP4 (2048 bits) per molecule, pooled
+    novelty.py            Strict + near-duplicate novelty vs the reference set
+    compute_geometry.py   PoseBusters, bond deviations, planarity, strain; pooled
     apply_filters.py      AND the user-selected criteria into one mask
     write_db.py           Write kept molecules to a new ASE .db
     write_jsons.py        Emit smiles.json + ecomp.json
     write_metrics.py      Append a CSV row
+    write_geometry.py     Emit <name>_geometry.json + <name>_bonds.csv
 
 plots/                    Matplotlib renderers (library, no Streamlit coupling)
   ecomp_bar.py            Average atom proportion per molecule (grouped bar)
   element_dist.py         Per-element count histogram, optional KDE overlay
   atoms_weight.py         Atom-count and molecular-weight KDE curves
+  functional_groups.py    Functional groups, ring types, saturation, IHD
+  geometry.py             PoseBusters pass rates, bond deviation, planarity, strain
+  registry.py             PLOTS (molecule-backed) + ARTIFACT_PLOTS (file-backed)
 
 baselines/                Reference CSVs for the pipeline parity gate
 artifacts/                Per-run manifests (and CLI outputs under artifacts/cli/)
@@ -63,6 +95,7 @@ bond_analyze.py           Bond-order rules used by build_molecule
 configs/datasets_config.py  Dataset metadata (atom_decoder, atomic_nb, …)
 
 requirements.txt          Python dependencies
+pyproject.toml            Packaging metadata — `pip install git+...`
 Dockerfile                Container image for Railway / Render / local docker
 plot_functions.py         Reference implementations the plots/ modules were ported from
 ```
@@ -157,6 +190,21 @@ run leaves a `manifest.json` behind.
 - **SMILES caching.** `evaluate.py` emits `db_smiles` so both JSON
   writers reuse the SMILES instead of recomputing. Big perf win —
   dropped a 4-DB filter from ~6 min to ~2 min.
+- **Geometry costs minutes, so it is opt-out.** `geometry: false` in
+  `params.yaml`, or the dashboard's "Compute geometry" box. Roughly
+  3 minutes per 20,000 molecules with the pool; PoseBusters'
+  `energy_ratio` module is off by default because it alone costs 16x
+  that (161 ms/molecule against 10 ms) for a check that passed on every
+  molecule we measured. `geometry_energy_check: true` turns it back on.
+- **Never put a new metric in the metrics CSV.** Its columns are pinned
+  by the parity gate. New measurements get their own artifact, named
+  through `pipelines/catalog.py`.
+- **Pools need the subprocess.** `multiprocessing` with spawn re-imports
+  `__main__`, and under Streamlit `__main__` is `app.py` — so a pool
+  inside a step would re-run the dashboard in every worker. The
+  dashboard therefore runs the pipeline as
+  `python -m pipelines.jobs run <params> <state>`; keep it that way
+  before adding parallelism anywhere.
 
 ## Credits
 

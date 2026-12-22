@@ -24,6 +24,8 @@ from typing import Callable
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 
+from . import geometry
+
 
 def _atom_count_per_molecule(
     named_datasets: dict[str, list], dataset_info: dict
@@ -86,4 +88,42 @@ def _element_distribution(
 PLOTS: dict[str, Callable] = {
     "Atom count per molecule": _atom_count_per_molecule,
     "Element distribution": _element_distribution,
+}
+
+
+# ---------------------------------------------------------------------------
+# Artifact-backed plots.
+#
+# PLOTS above takes loaded molecules. Everything the dashboard actually
+# renders instead takes `series`: a list of (label, path) pairs pointing
+# at artifacts a run already wrote, so comparing databases is a file read
+# rather than a pipeline run. Those two contracts cannot share a dict, so
+# they get one each.
+#
+#   render(series: list[tuple[str, str]], **options) -> Figure
+#
+# `artifact` names which file the paths point at, and `options` lists any
+# extra argument the UI must supply (and offer a control for).
+# ---------------------------------------------------------------------------
+ARTIFACT_PLOTS: dict[str, dict] = {
+    "PoseBusters pass rates": {
+        "render": geometry.posebusters_pass_rates,
+        "artifact": "geometry_json",
+        "options": (),
+    },
+    "Bond length deviation": {
+        "render": geometry.bond_deviation_distribution,
+        "artifact": "bonds_csv",
+        "options": ("bond_key",),
+    },
+    "Ring planarity": {
+        "render": geometry.planarity_distribution,
+        "artifact": "geometry_json",
+        "options": (),
+    },
+    "Strain energy": {
+        "render": geometry.strain_energy_distribution,
+        "artifact": "geometry_json",
+        "options": (),
+    },
 }

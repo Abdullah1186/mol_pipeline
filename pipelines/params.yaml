@@ -33,6 +33,10 @@ inputs:
 
 # Geometry is the slow step; set false for quick runs.
 geometry: true
+# PoseBusters' internal_energy check: 50 conformers per molecule, ~16x
+# the geometry cost (53 min vs 3 min per 20k set) for one boolean that
+# the strain energy already covers continuously.
+geometry_energy_check: false
 
 output_dir: artifacts/cli
 metrics_csv: artifacts/cli/molecular_metrics.csv

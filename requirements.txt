@@ -5,6 +5,7 @@ torch>=2.2,<2.6
 numpy>=1.24,<3
 scipy>=1.10,<2
 matplotlib>=3.7,<4
+posebusters>=0.3   # geometry validity checks (ComputeGeometry)
 
 # UI deps
 streamlit>=1.50,<2   # width="stretch" API (use_container_width removed)

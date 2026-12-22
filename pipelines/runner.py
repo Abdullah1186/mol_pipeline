@@ -6,10 +6,18 @@ What the runner does per input:
   3. evaluate(molecules, source_ids)      -> V/U + is_valid + is_unique
   3b. fingerprint(db_smiles)              -> fingerprints (ECFP4)
   3c. novelty(...)                        -> is_novel, novelty, tanimoto
+  3d. write_jsons("raw")                  -> <name>_raw.{smiles,ecomp}.json
+  3e. compute_geometry(molecules)         -> posebusters + bonds + strain
+      write_geometry(...)                 -> <name>_{geometry.json,bonds.csv}
+                                             (both skipped unless params.geometry)
   4. apply_filters(...)                   -> kept_molecules, kept_source_ids
   5. scan_odd_e_after(kept_molecules)     -> odd_after (in final kept set)
   6. write_db(kept_source_ids)            -> output_path
+     write_jsons(filtered)                -> <name>_filtered_*.{smiles,ecomp}.json
   7. write_metrics(...)                   -> csv_path
+
+Geometry never reaches the metrics CSV: its columns are pinned by the
+baseline parity gate, so the new measurements go to their own files.
 
 Artifacts flow by *name*: each step declares its `inputs` tuple, the
 runner pulls those names out of the per-pair `bag` dict.
@@ -26,10 +34,12 @@ from .manifest import Manifest, new_run_id
 from .steps.apply_filters import ApplyFilters
 from .steps.evaluate import Evaluate
 from .steps.fingerprint import Fingerprint
+from .steps.compute_geometry import ComputeGeometry
 from .steps.load_db import LoadDB
 from .steps.novelty import Novelty
 from .steps.scan_odd_e import ScanOddE
 from .steps.write_db import WriteDB
+from .steps.write_geometry import WriteGeometry
 from .steps.write_jsons import WriteJSONs
 from .steps.write_metrics import WriteMetrics, write_header
 from . import catalog
@@ -66,6 +76,13 @@ def _run_pair(ctx: RunContext) -> None:
     WriteJSONs("raw", basename=f"{ctx.input.name}_raw").execute(
         ctx, molecules=bag["molecules"], smiles=bag["db_smiles"],
     )
+
+    # 3e. geometry: the slow step, so it is opt-out via params.geometry.
+    # Results go to their own artifacts — the metrics CSV is pinned by
+    # the baseline parity gate and must not gain columns.
+    if ctx.params.geometry:
+        geom = ComputeGeometry().execute(ctx, molecules=bag["molecules"])
+        WriteGeometry().execute(ctx, **geom)
 
     # 4. apply user-selected filter criteria
     bag.update(ApplyFilters().execute(

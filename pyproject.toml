@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mol-pipeline"
+version = "0.1.0"
+description = "Filtering and analysis pipeline for databases of generated molecules"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+
+# Mirrors requirements.txt. The UI deps (streamlit, pandas) are not here:
+# app.py is scaffolding, and a project depending on this library should not
+# be made to install a web framework. `pip install mol-pipeline[ui]` for it.
+dependencies = [
+    "ase>=3.22,<4",
+    "rdkit>=2024.3",
+    "torch>=2.2,<2.6",
+    "numpy>=1.24,<3",
+    "scipy>=1.10,<2",
+    "matplotlib>=3.7,<4",
+    "pyyaml>=6.0,<7",
+    "posebusters>=0.3",
+]
+
+[project.optional-dependencies]
+ui = ["streamlit>=1.50,<2", "pandas>=2.0,<3"]
+
+# No [project.scripts] yet: runner.main() takes a params path defaulting to
+# the relative "pipelines/params.yaml", which does not exist for an installed
+# user, so a console script would ship broken. Run it as
+# `python -m pipelines.runner` from a checkout, or call pipelines.runner.run().
+
+[tool.setuptools]
+# rdkit_functions and bond_analyze are imported as top-level modules by
+# pipelines.steps (`from rdkit_functions import build_molecule`), so they
+# have to ship as modules, not just files in the repo.
+py-modules = ["rdkit_functions", "bond_analyze"]
+
+[tool.setuptools.packages.find]
+include = ["pipelines*", "plots*", "configs*"]
+
+[tool.setuptools.package-data]
+"*" = ["*.yaml", "*.yml"]

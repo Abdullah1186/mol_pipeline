@@ -33,6 +33,7 @@ from pipelines.quick import generate_raw_jsons
 from plots.atoms_weight import atom_count_distribution, weight_distribution
 from plots.ecomp_bar import bar_average_proportion
 from plots.element_dist import _available_elements, element_distribution
+from plots import geometry as geom_plots
 from plots.functional_groups import (
     PRESET_GROUPS, instance_counts, instances_barplot, ihd_barplot,
     load_mols, misc_stats, ring_types_plot,
@@ -200,6 +201,19 @@ if st.session_state.last_filter_run is not None:
     _rd = Path(st.session_state.last_filter_run["output_dir"])
     for _p in sorted(_rd.glob("*_filtered_*.ecomp.json")):
         ecomp_options[_p.name.replace(".ecomp.json", "")] = str(_p)
+
+
+# Geometry artifacts from the last filter run: {label: path}. Written by
+# WriteGeometry under the input's own name, so the labels here are the
+# dataset names rather than the _filtered_ ones.
+geometry_options: dict[str, str] = {}
+bonds_options: dict[str, str] = {}
+if st.session_state.last_filter_run is not None:
+    _gd = Path(st.session_state.last_filter_run["output_dir"])
+    for _p in sorted(_gd.glob("*_geometry.json")):
+        geometry_options[_p.name[: -len("_geometry.json")]] = str(_p)
+    for _p in sorted(_gd.glob("*_bonds.csv")):
+        bonds_options[_p.name[: -len("_bonds.csv")]] = str(_p)
 
 
 def _smiles_path(label: str) -> str | None:
@@ -392,6 +406,10 @@ with st.sidebar:
                          help="Drop odd-electron molecules.")
     filters_selected = FilterFlags(valid=f_valid, unique=f_unique,
                                    even_electrons=f_even)
+    f_geometry = st.checkbox(
+        "Compute geometry", value=True,
+        help="PoseBusters checks, bond deviations, ring planarity and "
+             "strain energy. Roughly 3 minutes per 20,000 molecules.")
     st.caption(f"applied = `{filters_selected.applied_label()}`")
 
     st.divider()
@@ -424,6 +442,16 @@ with st.sidebar:
         "Ring types & IHD",
         value=False, disabled=_plot_controls_disabled, key="dash_show_misc",
         help="Needs SMILES: generated once per raw dataset on first use.",
+    )
+    # Default True, not bool(geometry_options): Streamlit keeps a widget's
+    # stored value once created, so a default that flips when the first
+    # geometry run lands would be ignored and the plots would stay hidden.
+    show_geom = st.checkbox(
+        "Geometry (PoseBusters, strain, bonds)",
+        value=True, disabled=not geometry_options,
+        key="dash_show_geom",
+        help=("Needs a filter run with 'Compute geometry' on."
+              if not geometry_options else None),
     )
 
     st.markdown("### Datasets to compare")
@@ -467,6 +495,23 @@ with st.sidebar:
             "Quantity", ["Atom count", "Molecular weight", "Both"],
             index=2, key="dash_aw_which",
         )
+
+    geom_picked: list = []
+    geom_bonds_picked: list = []
+    geom_bond_key = None
+    if show_geom and geometry_options:
+        st.markdown("### Geometry plots")
+        _labels = st.multiselect(
+            "Runs", options=list(geometry_options),
+            default=list(geometry_options), key="dash_geom_runs")
+        geom_picked = [(lab, geometry_options[lab]) for lab in _labels]
+        geom_bonds_picked = [(lab, bonds_options[lab]) for lab in _labels
+                             if lab in bonds_options]
+        if geom_bonds_picked:
+            _keys = geom_plots.available_bond_keys(geom_bonds_picked)
+            if _keys:
+                geom_bond_key = st.selectbox("Bond type", _keys,
+                                             key="dash_geom_bond")
 
     fg_name, fg_smarts = None, None
     if show_fg and not _plot_controls_disabled:
@@ -591,6 +636,7 @@ with tab_filter:
             output_dir=str(run_dir),
             metrics_csv=str(run_dir / "molecular_metrics.csv"),
             artifacts_dir=str(run_dir / "artifacts"),
+            geometry=f_geometry,
         )
         st.session_state.last_filter_error = None
         st.session_state.filter_job = _start_filter_job(params, run_dir)
@@ -741,10 +787,35 @@ with tab_filter:
             _tiles.append(_render_atom_count)
         if atoms_wt_which in ("Molecular weight", "Both"):
             _tiles.append(_render_weight)
+    def _render_pb() -> None:
+        _show("PoseBusters pass rates",
+              geom_plots.posebusters_pass_rates(geom_picked),
+              "posebusters_pass_rates.png", "dl_pb", size=(9.0, 5.0))
+
+    def _render_planarity() -> None:
+        _show("Ring planarity", geom_plots.planarity_distribution(geom_picked),
+              "ring_planarity.png", "dl_plan")
+
+    def _render_strain() -> None:
+        _show("Strain energy", geom_plots.strain_energy_distribution(geom_picked),
+              "strain_energy.png", "dl_strain")
+
+    def _render_bonds() -> None:
+        _show(f"Bond length deviation — {geom_bond_key}",
+              geom_plots.bond_deviation_distribution(geom_bonds_picked,
+                                                     geom_bond_key),
+              "bond_deviation.png", "dl_bonds")
+
     _smiles_pending = (
         _ensure_smiles([lab for lab, _ in picked_series])
         if (show_fg or show_misc) and picked_series else []
     )
+    if show_geom and geom_picked:
+        _tiles.append(_render_pb)
+        _tiles.append(_render_planarity)
+        _tiles.append(_render_strain)
+        if geom_bonds_picked and geom_bond_key:
+            _tiles.append(_render_bonds)
     if not _smiles_pending:
         if show_fg and picked_series and fg_smarts:
             _tiles.append(_render_fg)
