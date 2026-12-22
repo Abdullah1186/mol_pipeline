@@ -46,7 +46,13 @@ class Evaluate(Step):
         for k, (positions, atom_types) in enumerate(molecules, start=1):
             mol = build_molecule(positions, atom_types, info)
             smi = mol2smiles(mol)
-            if smi is not None:
+            if smi is not None and len(Chem.rdmolops.GetMolFrags(mol)) > 1:
+                # Only split when there really is more than one fragment:
+                # GetMolFrags() without asMols=True returns atom indices and
+                # copies nothing, while the asMols=True + re-sanitise path
+                # costs ~160 us/molecule. Most generated molecules are a
+                # single fragment, where the largest fragment IS the molecule
+                # and the second pass returns the same SMILES.
                 frags = Chem.rdmolops.GetMolFrags(mol, asMols=True)
                 largest = max(frags, default=mol, key=lambda m: m.GetNumAtoms())
                 smi = mol2smiles(largest)
