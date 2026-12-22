@@ -31,6 +31,10 @@ from pipelines.runner import run as run_pipeline
 from plots.atoms_weight import atom_count_distribution, weight_distribution
 from plots.ecomp_bar import bar_average_proportion
 from plots.element_dist import _available_elements, element_distribution
+from plots.functional_groups import (
+    PRESET_GROUPS, instance_counts, instances_barplot, ihd_barplot,
+    load_mols, misc_stats, ring_types_plot,
+)
 
 
 st.set_page_config(page_title="Molecular Analysis Pipeline", layout="wide")
@@ -188,6 +192,22 @@ if st.session_state.last_filter_run is not None:
     for _p in sorted(_rd.glob("*_filtered_*.ecomp.json")):
         ecomp_options[_p.name.replace(".ecomp.json", "")] = str(_p)
 
+
+def _smiles_path(label: str) -> str | None:
+    """smiles.json for a dataset label, or None if not written yet.
+    Raw uploads skip SMILES by default (see generate_raw_jsons); filtered
+    runs always write them next to the ecomp.json."""
+    p = Path(ecomp_options[label].replace(".ecomp.json", ".smiles.json"))
+    return str(p) if p.exists() else None
+
+
+def _raw_combo(label: str):
+    """(fname, dataset, name) key in raw_jsons for a '<name>_raw' label."""
+    for combo in st.session_state.raw_jsons:
+        if f"{combo[2]}_raw" == label:
+            return combo
+    return None
+
 # True when at least one dropped file hasn't had its raw JSONs generated yet.
 # Used to disable plot controls so the user can't tweak settings that would
 # produce an empty / inconsistent dashboard mid-upload.
@@ -244,6 +264,18 @@ with st.sidebar:
         "Atom count & molecular weight",
         value=True, disabled=_plot_controls_disabled, key="dash_show_atoms_wt",
     )
+    # These need SMILES, which raw uploads don't generate up front, so they
+    # start off: enabling one runs a one-off RDKit pass per raw dataset.
+    show_fg = st.checkbox(
+        "Functional group instances",
+        value=False, disabled=_plot_controls_disabled, key="dash_show_fg",
+        help="Needs SMILES: generated once per raw dataset on first use.",
+    )
+    show_misc = st.checkbox(
+        "Ring types & IHD",
+        value=False, disabled=_plot_controls_disabled, key="dash_show_misc",
+        help="Needs SMILES: generated once per raw dataset on first use.",
+    )
 
     st.markdown("### Datasets to compare")
     if _plot_controls_disabled:
@@ -286,6 +318,21 @@ with st.sidebar:
             "Quantity", ["Atom count", "Molecular weight", "Both"],
             index=2, key="dash_aw_which",
         )
+
+    fg_name, fg_smarts = None, None
+    if show_fg and not _plot_controls_disabled:
+        st.markdown("### Functional group plot")
+        _choice = st.selectbox(
+            "Group", [*PRESET_GROUPS, "Custom SMARTS"], key="dash_fg_choice",
+        )
+        if _choice == "Custom SMARTS":
+            fg_smarts = st.text_input(
+                "SMARTS", value="[OX2H]", key="dash_fg_smarts",
+            ).strip() or None
+            fg_name = fg_smarts
+        else:
+            fg_name, fg_smarts = _choice, PRESET_GROUPS[_choice]
+            st.caption(f"SMARTS: `{fg_smarts}`")
 
 
 
@@ -444,10 +491,11 @@ with tab_filter:
             file_name=filename, mime="image/png", key=key,
         )
 
-    def _show(title: str, fig, filename: str, key: str) -> None:
+    def _show(title: str, fig, filename: str, key: str, size=_TILE_SIZE,
+              rect=(0, 0, 1, 1)) -> None:
         st.markdown(f"**{title}**")
-        fig.set_size_inches(*_TILE_SIZE)
-        fig.tight_layout()
+        fig.set_size_inches(*size)
+        fig.tight_layout(rect=rect)  # rect leaves room for figure legends
         st.pyplot(fig, width="stretch")
         _download_fig(fig, filename, key)
         plt.close(fig)  # free memory: Streamlit reruns build fresh figures
@@ -469,6 +517,54 @@ with tab_filter:
         _show("Molecular weight (g/mol)", weight_distribution(picked_series),
               "molecular_weight_kde.png", "dl_weight")
 
+    # RDKit parsing is the slow part, so the parsed molecules are cached
+    # per file (keyed on mtime) and the per-plot stats on top of that.
+    @st.cache_resource(show_spinner=False, max_entries=16)
+    def _mols(smiles_path: str, mtime: float):
+        return load_mols(smiles_path)
+
+    @st.cache_data(show_spinner=False)
+    def _fg_counts(smiles_path: str, mtime: float, smarts: str) -> dict:
+        return instance_counts(_mols(smiles_path, mtime), smarts)
+
+    @st.cache_data(show_spinner=False)
+    def _misc(smiles_path: str, mtime: float) -> dict:
+        return misc_stats(_mols(smiles_path, mtime))
+
+    def _smiles_series(fn) -> list:
+        out = []
+        for lab, _ in picked_series:
+            sp = _smiles_path(lab)
+            if sp is not None:
+                out.append((lab, fn(sp, Path(sp).stat().st_mtime)))
+        return out
+
+    def _render_fg() -> None:
+        try:
+            with st.spinner("Searching for substructure…"):
+                data = _smiles_series(
+                    lambda sp, mt: _fg_counts(sp, mt, fg_smarts))
+        except ValueError as e:
+            st.markdown(f"**Functional group — {fg_name}**")
+            st.error(str(e))
+            return
+        _show(f"Functional group — {fg_name}",
+              instances_barplot(data, fg_name),
+              "functional_group_instances.png", "dl_fg")
+
+    def _render_rings() -> None:
+        with st.spinner("Counting rings…"):
+            data = _smiles_series(_misc)
+        _show("Ring types per molecule", ring_types_plot(data),
+              "ring_types.png", "dl_rings", size=(7.0, 6.0),
+              rect=(0, 0, 1, 0.94))
+
+    def _render_ihd() -> None:
+        with st.spinner("Computing IHD…"):
+            data = _smiles_series(_misc)
+        _show("Average index of hydrogen deficiency", ihd_barplot(data),
+              "ihd.png", "dl_ihd")
+
 
     # Build the list of (title, render_fn) pairs the user has asked for.
     _tiles: list = []
@@ -481,6 +577,11 @@ with tab_filter:
             _tiles.append(_render_atom_count)
         if atoms_wt_which in ("Molecular weight", "Both"):
             _tiles.append(_render_weight)
+    if show_fg and picked_series and fg_smarts:
+        _tiles.append(_render_fg)
+    if show_misc and picked_series:
+        _tiles.append(_render_rings)
+        _tiles.append(_render_ihd)
 
 
 with tab_dashboard:
@@ -523,6 +624,32 @@ with tab_dashboard:
                         f"avg {_sm['mean_atoms']:.1f} atoms · "
                         f"avg {_sm['mean_mw']:.1f} g/mol"
                     )
+
+        # --- SMILES for raw datasets, generated on first use ------------
+        if (show_fg or show_misc):
+            _need = [
+                (lab, _raw_combo(lab)) for lab, _ in picked_series
+                if _smiles_path(lab) is None and _raw_combo(lab) is not None
+            ]
+            if _need:
+                _sbar = _ProgressBar(
+                    "Generating SMILES for",
+                    [c[2] for _, c in _need],
+                    [_mol_count(st.session_state.rows[c[0]]["path"]) for _, c in _need],
+                    _UPLOAD_WEIGHTS,
+                )
+                for _i, (_lab, _combo) in enumerate(_need):
+                    _row = st.session_state.rows[_combo[0]]
+                    _smi, _eco = generate_raw_jsons(
+                        Input(path=str(_row["path"]), dataset=_row["dataset"],
+                              name=_row["name"]),
+                        st.session_state.session_dir / "raw",
+                        include_smiles=True,
+                        on_progress=lambda stage, done, total, _i=_i:
+                            _sbar.update(_i, stage, done, total),
+                    )
+                    st.session_state.raw_jsons[_combo] = {"smiles": _smi, "ecomp": _eco}
+                _sbar.empty()
 
         # --- Plot grid: 2 tiles per row ----------------------------------
         if not _tiles:
