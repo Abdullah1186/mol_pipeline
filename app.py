@@ -46,8 +46,8 @@ from plots.functional_groups import (
 )
 
 
-st.set_page_config(page_title="Molecular Analysis Pipeline", layout="wide")
-st.title("Molecular Analysis Pipeline")
+st.set_page_config(page_title="Molecular Analysis Dashboard", layout="wide")
+st.title("Molecular Analysis Dashboard")
 
 
 # ---------------------------------------------------------------------------
@@ -209,17 +209,33 @@ if st.session_state.last_filter_run is not None:
         ecomp_options[_p.name.replace(".ecomp.json", "")] = str(_p)
 
 
-# Geometry artifacts from the last filter run: {label: path}. Written by
-# WriteGeometry under the input's own name, so the labels here are the
-# dataset names rather than the _filtered_ ones.
+# Geometry artifacts: {label: path}, labelled by the dataset's own name.
+#
+# Two places produce them, and the numbers are identical either way --
+# ComputeGeometry runs at step 3e on the RAW molecule set, before
+# apply_filters, so no filter flag can change them:
+#   * the on-demand geometry job below, writing into the session dir
+#   * a full filter run, writing into its run dir
+# The filter run is read second so it wins on a label collision, being
+# the more recent of the two in practice.
+GEOMETRY_DIR = Path(st.session_state.session_dir) / "geometry"
+
+
+def _collect_geometry(d: Path, geo: dict, bonds: dict) -> None:
+    if not d.is_dir():
+        return
+    for p_ in sorted(d.glob("*_geometry.json")):
+        geo[p_.name[: -len("_geometry.json")]] = str(p_)
+    for p_ in sorted(d.glob("*_bonds.csv")):
+        bonds[p_.name[: -len("_bonds.csv")]] = str(p_)
+
+
 geometry_options: dict[str, str] = {}
 bonds_options: dict[str, str] = {}
+_collect_geometry(GEOMETRY_DIR, geometry_options, bonds_options)
 if st.session_state.last_filter_run is not None:
-    _gd = Path(st.session_state.last_filter_run["output_dir"])
-    for _p in sorted(_gd.glob("*_geometry.json")):
-        geometry_options[_p.name[: -len("_geometry.json")]] = str(_p)
-    for _p in sorted(_gd.glob("*_bonds.csv")):
-        bonds_options[_p.name[: -len("_bonds.csv")]] = str(_p)
+    _collect_geometry(Path(st.session_state.last_filter_run["output_dir"]),
+                      geometry_options, bonds_options)
 
 
 def _smiles_path(label: str) -> str | None:
@@ -339,6 +355,60 @@ def _filter_job_snapshot(job: dict) -> dict:
     return snap
 
 
+@st.cache_resource
+def _geometry_jobs() -> dict:
+    """Process-wide {geometry_json_path: {"proc", "state", "log"}}."""
+    return {}
+
+
+def _start_geometry_job(jobs: dict, key: str, inp: Input,
+                        energy_check: bool) -> None:
+    target = Path(key)
+    state = GEOMETRY_DIR / f"_job_{inp.name}.state.json"
+    log = GEOMETRY_DIR / f"_job_{inp.name}.log"
+    GEOMETRY_DIR.mkdir(parents=True, exist_ok=True)
+    state.unlink(missing_ok=True)  # never read a previous run's state
+    with open(log, "wb") as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pipelines.jobs", "geometry",
+             inp.path, inp.dataset, inp.name, str(target.parent), str(state),
+             "true" if energy_check else "false"],
+            cwd=_REPO_DIR, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=err,
+        )
+    jobs[key] = {"proc": proc, "state": state, "log": log}
+
+
+def _ensure_geometry(energy_check: bool) -> list[tuple[str, dict]]:
+    """Start (once) a geometry job for every uploaded DB without one.
+
+    Mirrors _ensure_smiles: a failed job is NOT retried automatically,
+    because this runs every second and a deterministic failure would
+    loop forever. Returns (label, snapshot) for jobs still running or
+    failed; an empty list means every upload has its artifacts.
+    """
+    jobs = _geometry_jobs()
+    for entry in jobs.values():  # reap exited workers
+        _job_snapshot(entry)
+    pending = []
+    for fname, row in st.session_state.rows.items():
+        name = row["name"]
+        key = str(GEOMETRY_DIR / f"{name}_geometry.json")
+        # Already measured, by this job or by a filter run.
+        if name in geometry_options:
+            continue
+        entry = jobs.get(key)
+        snap = _job_snapshot(entry) if entry else None
+        if entry is None or (snap.get("finished") and not snap.get("error")
+                             and not Path(key).exists()):
+            _start_geometry_job(jobs, key, Input(
+                path=str(row["path"]), dataset=row["dataset"], name=name),
+                energy_check)
+            snap = {"stage": "load_db", "done": 0, "total": 0}
+        pending.append((name, snap))
+    return pending
+
+
 def _ensure_smiles(labels: list[str]) -> list[tuple[str, dict]]:
     """Start (once) a job for each raw label without SMILES. Returns
     (label, snapshot) for jobs still running or failed."""
@@ -449,15 +519,15 @@ with st.sidebar:
         value=False, disabled=_plot_controls_disabled, key="dash_show_misc",
         help="Needs SMILES: generated once per raw dataset on first use.",
     )
-    # Default True, not bool(geometry_options): Streamlit keeps a widget's
-    # stored value once created, so a default that flips when the first
-    # geometry run lands would be ignored and the plots would stay hidden.
+    # Off by default: ticking it starts the measurement, which costs
+    # ~40 s per 20k molecules locally and minutes on a small container.
+    # The user should opt into that, not discover it.
     show_geom = st.checkbox(
         "Geometry (PoseBusters, strain, bonds)",
-        value=True, disabled=not geometry_options,
+        value=False, disabled=_plot_controls_disabled,
         key="dash_show_geom",
-        help=("Needs a filter run with 'Compute geometry' on."
-              if not geometry_options else None),
+        help="Measured on the raw molecules in the background the first "
+             "time you tick this; no filter run needed. Cached afterwards.",
     )
 
     st.markdown("### Datasets to compare")
@@ -502,9 +572,16 @@ with st.sidebar:
             index=2, key="dash_aw_which",
         )
 
+    geom_energy = False
     geom_picked: list = []
     geom_bonds_picked: list = []
     geom_bond_key = None
+    if show_geom:
+        geom_energy = st.checkbox(
+            "Include strain-energy ratio check", value=False,
+            key="dash_geom_energy",
+            help="PoseBusters' energy_ratio module. ~16x slower for a "
+                 "check that passed on every molecule measured so far.")
     if show_geom and geometry_options:
         st.markdown("### Geometry plots")
         _labels = st.multiselect(
@@ -816,6 +893,10 @@ with tab_filter:
         _ensure_smiles([lab for lab, _ in picked_series])
         if (show_fg or show_misc) and picked_series else []
     )
+    # Ticking the geometry box is what starts the measurement. Untick it
+    # and nothing new is launched; jobs already running are left to
+    # finish and their artifacts stay cached for next time.
+    _geom_pending = _ensure_geometry(geom_energy) if show_geom else []
     if show_geom and geom_picked:
         _tiles.append(_render_pb)
         _tiles.append(_render_planarity)
@@ -870,6 +951,33 @@ with tab_dashboard:
                         f"avg {_sm['mean_atoms']:.1f} atoms · "
                         f"avg {_sm['mean_mw']:.1f} g/mol"
                     )
+
+        # --- Geometry progress (background jobs) -------------------------
+        if _geom_pending:
+            @st.fragment(run_every=1.0)
+            def _geometry_progress() -> None:
+                jobs = _ensure_geometry(geom_energy)
+                if not jobs:
+                    st.rerun(scope="app")  # all done: pick up the artifacts
+                with st.container(border=True):
+                    st.markdown("**Measuring geometry**")
+                    st.caption(
+                        "PoseBusters checks, bond deviations, ring planarity "
+                        "and strain energy, on the raw molecules. Runs in the "
+                        "background; every other plot stays usable."
+                    )
+                    for lab, job in jobs:
+                        if job.get("error"):
+                            st.error(f"{lab}: {job['error']}")
+                            continue
+                        done, total = job.get("done", 0), job.get("total", 0)
+                        frac = (done / total) if total else 0.0
+                        what = ("Loading" if job.get("stage") == "load_db"
+                                else "Measuring")
+                        st.progress(min(frac, 1.0), text=(
+                            f"**{lab}** · {what} {done:,}/{total:,} · {frac:.0%}"
+                        ))
+            _geometry_progress()
 
         # --- SMILES progress for raw datasets (background jobs) ---------
         if _smiles_pending:

@@ -163,7 +163,13 @@ class PlotTest(unittest.TestCase):
 
 
 class DashboardGeometryTest(unittest.TestCase):
-    """After a run with geometry on, the dashboard offers the plots."""
+    """A filter run with geometry on also feeds the plots.
+
+    The box is opt-in (ticking it is what starts a measurement), so the
+    test ticks it. What this covers that the no-filter test does not:
+    artifacts written by a *filter run* are found and plotted, and
+    ticking the box then must NOT launch a redundant job.
+    """
 
     def test_tiles_appear_after_a_run(self):
         from streamlit.testing.v1 import AppTest
@@ -188,12 +194,137 @@ class DashboardGeometryTest(unittest.TestCase):
             self.assertIsNone(at.session_state["last_filter_error"])
 
             at.run()
+            box = [c for c in at.checkbox if c.key == "dash_show_geom"][0]
+            self.assertFalse(box.disabled)
+            box.check()
+            at.run()
+
+            # The filter run already measured it; ticking the box must
+            # reuse those artifacts rather than start a second job.
+            self.assertFalse((sd / "geometry").is_dir(),
+                             "a redundant geometry job was launched")
+
             titles = [m.value for m in at.markdown]
             for expected in ("**PoseBusters pass rates**", "**Ring planarity**",
                              "**Strain energy**"):
                 self.assertIn(expected, titles)
             self.assertTrue(any(t.startswith("**Bond length deviation")
                                 for t in titles), titles)
+        finally:
+            shutil.rmtree(sd, ignore_errors=True)
+
+
+class GeometryJobTest(unittest.TestCase):
+    """`python -m pipelines.jobs geometry` — the on-demand path.
+
+    Geometry runs at step 3e on the RAW molecule set, before
+    apply_filters, so requiring a filter run to see it was incidental.
+    These cover the decoupled path.
+    """
+
+    def test_job_writes_the_same_artifacts_as_a_full_run(self):
+        import subprocess
+        import sys
+
+        tmp = Path(tempfile.mkdtemp(prefix="geomjob_"))
+        try:
+            db = make_qm9_db(tmp / "Solo.db", repeat=10)
+            out = tmp / "out"
+            state = tmp / "state.json"
+            proc = subprocess.run(
+                [sys.executable, "-m", "pipelines.jobs", "geometry",
+                 str(db), "qm9", "Solo", str(out), str(state), "false"],
+                cwd=REPO, capture_output=True, timeout=1800)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode()[-2000:])
+
+            self.assertTrue((out / "Solo_geometry.json").exists())
+            self.assertTrue((out / "Solo_bonds.csv").exists())
+
+            snap = json.loads(state.read_text())
+            self.assertTrue(snap["finished"])
+            self.assertIsNone(snap.get("error"))
+
+            # Same shape the pipeline's WriteGeometry produces.
+            g = json.loads((out / "Solo_geometry.json").read_text())
+            self.assertEqual(g["source"], "Solo")
+            self.assertIn("p95", g["summary"]["strain_energy_kcal_per_mol"])
+
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_job_numbers_match_the_pipeline(self):
+        """The job must not be a second, drifting implementation."""
+        import subprocess
+        import sys
+
+        tmp = Path(tempfile.mkdtemp(prefix="geomsame_"))
+        try:
+            params = run_toy(tmp, names=("Same",), repeat=10)
+            from_pipeline = json.loads(
+                (Path(params.output_dir) / "Same_geometry.json").read_text())
+
+            out = tmp / "jobout"
+            subprocess.run(
+                [sys.executable, "-m", "pipelines.jobs", "geometry",
+                 str(tmp / "Same.db"), "qm9", "Same", str(out),
+                 str(tmp / "s.json"), "false"],
+                cwd=REPO, check=True, capture_output=True, timeout=1800)
+            from_job = json.loads((out / "Same_geometry.json").read_text())
+
+            self.assertEqual(from_job["summary"], from_pipeline["summary"])
+            self.assertEqual(from_job["per_molecule"],
+                             from_pipeline["per_molecule"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_bad_arity_is_rejected(self):
+        import subprocess
+        import sys
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "pipelines.jobs", "geometry", "only-one"],
+            cwd=REPO, capture_output=True, timeout=300)
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn(b"usage", proc.stderr.lower())
+
+
+class DashboardGeometryWithoutFilterTest(unittest.TestCase):
+    """Ticking the geometry box alone must produce the plots."""
+
+    def test_tick_box_no_filter_run(self):
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(REPO / "app.py"), default_timeout=900)
+        at.run()
+        sd = Path(at.session_state["session_dir"]).resolve()
+        try:
+            make_qm9_db(sd / "Solo.db", repeat=12)
+            at.session_state["rows"] = {"Solo.db": {
+                "dataset": "qm9", "name": "Solo", "path": sd / "Solo.db"}}
+            at.run()
+            at.run()
+
+            box = [c for c in at.checkbox if c.key == "dash_show_geom"][0]
+            self.assertFalse(box.disabled,
+                             "geometry must be tickable without a filter run")
+            box.check()
+            at.run()
+
+            for _ in range(900):
+                at.run()
+                self.assertFalse(at.exception, [e.value for e in at.exception])
+                if any(m.value.startswith("**PoseBusters")
+                       for m in at.markdown):
+                    break
+                time.sleep(0.4)
+
+            self.assertIsNone(at.session_state["last_filter_run"],
+                              "no filter run should have happened")
+            titles = [m.value for m in at.markdown]
+            for expected in ("**PoseBusters pass rates**", "**Ring planarity**",
+                             "**Strain energy**"):
+                self.assertIn(expected, titles)
+            self.assertTrue((sd / "geometry" / "Solo_geometry.json").exists())
         finally:
             shutil.rmtree(sd, ignore_errors=True)
 

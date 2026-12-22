@@ -17,6 +17,7 @@ Protocol: the parent starts
 
     python -m pipelines.jobs smiles <db> <dataset> <name> <target> <state>
     python -m pipelines.jobs run <params.yaml> <state>
+    python -m pipelines.jobs geometry <db> <dataset> <name> <out_dir> <state> <energy>
 
 and polls <state>, a small JSON file rewritten atomically with
 {stage, done, total[, finished, error]}. <target> is written atomically
@@ -118,6 +119,67 @@ def smiles_job(job, inp: Input, target_str: str) -> None:
         job["finished"] = True
 
 
+def geometry_job(job, inp: Input, out_dir_str: str, energy_check: bool) -> None:
+    """Measure geometry for one raw DB and write its two artifacts.
+
+    Geometry is the pipeline's step 3e, and it runs on the *raw* molecule
+    set — before apply_filters — so none of it depends on the filter
+    flags. Running it here means the dashboard can offer the geometry
+    plots off an upload alone, instead of making the user trigger a
+    filter run that cannot change a single number in them.
+
+    Writes <out_dir>/<name>_geometry.json and <name>_bonds.csv, the same
+    names catalog.py gives them in a full run, so the plots read either
+    without caring which produced it. Never raises.
+    """
+    import torch
+    torch.set_num_threads(1)
+
+    from .workers import log_once
+    log_once("geometry job")
+
+    from .config import FilterFlags, Params
+    from .context import RunContext
+    from .manifest import Manifest, new_run_id
+    from .steps.compute_geometry import ComputeGeometry
+    from .steps.load_db import LoadDB
+    from .steps.write_geometry import WriteGeometry
+
+    out_dir = Path(out_dir_str)
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        # A minimal Params: only output_dir and the geometry flags are
+        # read by the two steps below. No metrics CSV is written, so the
+        # parity gate is untouched by this path.
+        params = Params(
+            filters=FilterFlags(), inputs=(inp,),
+            output_dir=str(out_dir),
+            metrics_csv=str(out_dir / "_geometry_job_metrics.csv"),
+            artifacts_dir=str(out_dir / "_artifacts"),
+            geometry=True, geometry_energy_check=energy_check,
+        )
+        run_id = new_run_id()
+        ctx = RunContext(
+            run_id=run_id, params=params,
+            manifest=Manifest(run_id=run_id, params_hash=params.hash(),
+                              artifacts_dir=Path(params.artifacts_dir)),
+            input=inp,
+            progress=lambda stage, done, total: job.update(
+                stage=stage, done=done, total=total),
+        )
+
+        bag = LoadDB().execute(ctx)
+        geom = ComputeGeometry().execute(ctx, molecules=bag["molecules"])
+        written = WriteGeometry().execute(ctx, **geom)
+        job["geometry_path"] = str(written["geometry_path"])
+        job["bonds_path"] = str(written["bonds_path"])
+    except Exception as e:
+        traceback.print_exc()  # full detail lands in the job's log file
+        job["error"] = f"{type(e).__name__}: {e}"
+    finally:
+        job["finished"] = True
+
+
 def run_job(job, params_path: str) -> None:
     """Run the whole pipeline over `params_path`, reporting progress.
 
@@ -167,7 +229,8 @@ def _exit_when_orphaned(parent_pid: int) -> None:
 
 USAGE = """usage:
   python -m pipelines.jobs smiles <db> <dataset> <name> <target> <state>
-  python -m pipelines.jobs run <params.yaml> <state>"""
+  python -m pipelines.jobs run <params.yaml> <state>
+  python -m pipelines.jobs geometry <db> <dataset> <name> <out_dir> <state> <energy>"""
 
 
 def main(argv: list[str]) -> int:
@@ -179,6 +242,11 @@ def main(argv: list[str]) -> int:
     elif cmd == "run" and len(argv) == 3:
         _, params_path, state_path = argv
         work = lambda state: run_job(state, params_path)  # noqa: E731
+    elif cmd == "geometry" and len(argv) == 7:
+        _, db, dataset, name, out_dir, state_path, energy = argv
+        work = lambda state: geometry_job(  # noqa: E731
+            state, Input(path=db, dataset=dataset, name=name), out_dir,
+            energy.lower() in ("1", "true", "yes"))
     else:
         print(USAGE, file=sys.stderr)
         return 2
