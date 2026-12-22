@@ -22,6 +22,20 @@ COPY . .
 
 # Railway / Render inject $PORT; default to 8501 for local docker run.
 ENV PORT=8501
+
+# Pool worker ceiling for the deployed container.
+#
+# pipelines/workers.py sizes pools from the cgroup CPU and memory limits,
+# but if the runtime does not expose those files where expected it sees
+# "no limit" and falls back to the core count - which inside a container
+# is the HOST's, not ours. That is what spawned a pool big enough to kill
+# the server with "can't start new thread".
+#
+# So state the bound explicitly here rather than relying on detection.
+# Raise it to match the instance: roughly one worker per 600 MB of RAM
+# and per vCPU (so 8 GB / 8 vCPU -> 8). The startup log line beginning
+# "[workers]" prints what was detected and what is actually in use.
+ENV MOL_PIPELINE_WORKERS=2
 EXPOSE 8501
 
 # --server.address=0.0.0.0 so the host can reach us; --server.headless=true

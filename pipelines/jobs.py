@@ -128,6 +128,12 @@ def run_job(job, params_path: str) -> None:
     import torch
     torch.set_num_threads(1)
 
+    # Says what this box lets us have before any pool is built, so a
+    # slow or serial run on a deployed instance is explained by the log
+    # rather than guessed at from a traceback.
+    from .workers import log_once
+    log_once("pipeline job")
+
     from .config import load_params
     from .runner import run as run_pipeline
 

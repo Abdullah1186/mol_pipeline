@@ -60,6 +60,7 @@ from rdkit.Geometry import Point3D
 from rdkit_functions import build_molecule, build_xae_molecule
 
 from ..context import RunContext
+from ..workers import pool_size
 from ..datasets import info_for
 from .base import Step
 
@@ -69,6 +70,12 @@ CHUNK = 250
 # Below this, a pool costs more than it saves (see fingerprint.py; the
 # per-molecule cost here is ~100x higher, so the threshold is lower).
 POOL_THRESHOLD = 500
+
+# A geometry worker holds torch, RDKit and PoseBusters plus a chunk of
+# molecules. Measured RSS sits near 500 MB; the figure only has to be
+# the right order of magnitude to stop a small container from being
+# asked for more workers than it can hold.
+WORKER_MB = 600
 
 PERCENTILES = (5, 25, 50, 75, 95)
 
@@ -338,9 +345,14 @@ class ComputeGeometry(Step):
         ]
 
         results: list[dict] = []
-        if n >= POOL_THRESHOLD:
+        # Not Pool() with no argument: that asks os.cpu_count(), which
+        # reports the host's cores inside a container and oversubscribes
+        # a small instance until the parent cannot start a thread.
+        n_workers = pool_size(WORKER_MB, n_tasks=len(tasks))
+        if n >= POOL_THRESHOLD and n_workers > 1:
             mp = multiprocessing.get_context("spawn")
-            with mp.Pool(initializer=_init_worker, initargs=(config,)) as pool:
+            with mp.Pool(n_workers, initializer=_init_worker,
+                         initargs=(config,)) as pool:
                 for chunk in pool.imap(geometry_for_chunk, tasks):
                     results.extend(chunk)
                     ctx.tick("compute_geometry", len(results), n)

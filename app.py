@@ -29,10 +29,16 @@ from ase.db import connect
 
 from pipelines.config import FilterFlags, Input, Params, dump_params
 from pipelines.jobs import read_state
+from pipelines.workers import log_once
 from pipelines.quick import generate_raw_jsons
 from plots.atoms_weight import atom_count_distribution, weight_distribution
 from plots.ecomp_bar import bar_average_proportion
 from plots.element_dist import _available_elements, element_distribution
+
+# Once per server process: the container limits this instance is under.
+# Streamlit re-executes this script on every interaction, so log_once's
+# module-level guard is what keeps it to a single line.
+log_once("streamlit server")
 from plots import geometry as geom_plots
 from plots.functional_groups import (
     PRESET_GROUPS, instance_counts, instances_barplot, ihd_barplot,

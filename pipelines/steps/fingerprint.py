@@ -19,6 +19,7 @@ from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
 
 from ..context import RunContext
+from ..workers import pool_size
 from .base import Step
 
 RADIUS = 2
@@ -39,6 +40,10 @@ _GEN = rdFingerprintGenerator.GetMorganGenerator(radius=RADIUS, fpSize=N_BITS)
 # Crossover is near 6,000; 10,000 keeps a margin on a slower machine.
 # Tests monkeypatch this to force either path.
 POOL_THRESHOLD = 10_000
+
+# RDKit only — no torch, no PoseBusters — so a fingerprint worker is far
+# cheaper than a geometry one.
+WORKER_MB = 250
 # Molecules per task handed to a worker. Big enough that the IPC cost
 # disappears against the work.
 CHUNKSIZE = 500
@@ -62,7 +67,9 @@ class Fingerprint(Step):
 
     def run(self, ctx: RunContext, *, db_smiles, **_: Any) -> dict[str, Any]:
         n = len(db_smiles)
-        if n >= POOL_THRESHOLD:
+        # pool_size returns 1 when the box cannot afford workers (a small
+        # container), in which case serial is the only safe path.
+        if n >= POOL_THRESHOLD and pool_size(WORKER_MB) > 1:
             fps = self._parallel(ctx, db_smiles)
         else:
             fps = []
@@ -81,7 +88,8 @@ class Fingerprint(Step):
         # default anyway.
         mp = multiprocessing.get_context("spawn")
         fps = []
-        with mp.Pool() as pool:
+        n_chunks = max(1, -(-n // CHUNKSIZE))
+        with mp.Pool(pool_size(WORKER_MB, n_tasks=n_chunks)) as pool:
             for k, fp in enumerate(
                 pool.imap(fp_from_smiles, db_smiles, chunksize=CHUNKSIZE),
                 start=1,
