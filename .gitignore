@@ -27,3 +27,6 @@ baselines/*.db
 # User-uploaded DBs via the Streamlit UI (one subdir per session)
 /.uploads/
 next.txt
+claude.md
+.gitignore
+diagnosis_smiles.py

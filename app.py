@@ -14,7 +14,8 @@ import io
 import json
 import shutil
 import tempfile
-import threading
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from ase.data import atomic_masses, atomic_numbers
 from ase.db import connect
 
 from pipelines.config import FilterFlags, Input, Params
+from pipelines.jobs import read_state
 from pipelines.quick import generate_raw_jsons
 from pipelines.runner import run as run_pipeline
 from plots.atoms_weight import atom_count_distribution, weight_distribution
@@ -212,41 +214,67 @@ def _raw_combo(label: str):
 
 
 # ---------------------------------------------------------------------------
-# SMILES generation for raw uploads, in background threads.
-# Streamlit aborts the script on every widget click, so doing the RDKit pass
-# inline meant any click mid-run threw the work away and started again. A
-# thread outlives reruns; the script only starts jobs and polls them.
+# SMILES generation for raw uploads, in background processes.
+# Streamlit aborts the script on every widget click, so the work can't run
+# inline. It used to run in a thread, but the SMILES pass is CPU-bound
+# Python and a thread shares the GIL with the server and every rerun: 3 QM9
+# uploads took 20-44 s for ~12 s of work. Each job is now a separate
+# `python -m pipelines.jobs` process (not multiprocessing: see that module's
+# docstring); the script only starts jobs and polls their state files.
 # ---------------------------------------------------------------------------
 _SMILES_WEIGHTS = {"load_db": 0.25, "smiles": 0.75}  # from profiling
+_REPO_DIR = Path(__file__).resolve().parent
 
 
 @st.cache_resource
 def _smiles_jobs() -> dict:
-    """Process-wide {smiles_path: job}. job = {stage, done, total, error}."""
+    """Process-wide {smiles_path: {"proc", "state", "log"[, "final"]}}."""
     return {}
 
 
-def _smiles_job_run(job: dict, inp: Input, target: Path) -> None:
-    # Work in a scratch dir: generate_raw_jsons also rewrites the ecomp.json,
-    # and the dashboard may be reading the real one at the same time.
-    work = target.parent / f"_smiles_tmp_{target.stem}"
-    try:
-        def _progress(stage, done, total):
-            job.update(stage=stage, done=done, total=total)
-        smi, _ = generate_raw_jsons(inp, work, include_smiles=True,
-                                    on_progress=_progress)
-        smi.replace(target)
-    except Exception as e:  # surfaced in the UI
-        job["error"] = f"{type(e).__name__}: {e}"
-    finally:
-        shutil.rmtree(work, ignore_errors=True)
-        job["finished"] = True
+def _start_smiles_job(jobs: dict, key: str, inp: Input) -> None:
+    target = Path(key)
+    state = target.with_name(f"_job_{target.stem}.state.json")
+    log = target.with_name(f"_job_{target.stem}.log")
+    state.unlink(missing_ok=True)  # never read a previous run's state
+    with open(log, "wb") as err:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "pipelines.jobs", "smiles",
+             inp.path, inp.dataset, inp.name, str(target), str(state)],
+            cwd=_REPO_DIR, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=err,
+        )
+    jobs[key] = {"proc": proc, "state": state, "log": log}
+
+
+def _job_snapshot(entry: dict) -> dict:
+    """Current state of a job as a plain dict. Once the process has exited
+    the result is frozen in entry["final"] and its files are removed."""
+    if "final" in entry:
+        return entry["final"]
+    code = entry["proc"].poll()
+    snap = read_state(entry["state"])  # read after poll(): final if exited
+    if code is None:
+        return snap
+    if not snap.get("finished"):
+        # Died without reaching its finally (killed, segfault, OOM, bad import).
+        tail = entry["log"].read_text(errors="replace").strip().splitlines()[-1:]
+        snap.update(finished=True, error=(
+            f"worker exited unexpectedly (code {code})"
+            + (f": {tail[0]}" if tail else "")))
+    entry["final"] = snap
+    entry["state"].unlink(missing_ok=True)
+    if not snap.get("error"):
+        entry["log"].unlink(missing_ok=True)  # keep the log of a failure
+    return snap
 
 
 def _ensure_smiles(labels: list[str]) -> list[tuple[str, dict]]:
-    """Start (once) a job for each raw label without SMILES. Returns the
-    (label, job) pairs still running or failed."""
+    """Start (once) a job for each raw label without SMILES. Returns
+    (label, snapshot) for jobs still running or failed."""
     jobs = _smiles_jobs()
+    for entry in jobs.values():  # reap exited workers, even ones no longer shown
+        _job_snapshot(entry)
     pending = []
     for lab in labels:
         if _smiles_path(lab) is not None:
@@ -254,17 +282,19 @@ def _ensure_smiles(labels: list[str]) -> list[tuple[str, dict]]:
         combo = _raw_combo(lab)
         if combo is None:
             continue
-        row = st.session_state.rows[combo[0]]
-        target = Path(ecomp_options[lab].replace(".ecomp.json", ".smiles.json"))
-        job = jobs.get(str(target))
-        if job is None or (job.get("finished") and not job.get("error")
-                           and not target.exists()):
-            job = {"stage": "load_db", "done": 0, "total": 0}
-            jobs[str(target)] = job
-            inp = Input(path=str(row["path"]), dataset=row["dataset"], name=row["name"])
-            threading.Thread(target=_smiles_job_run, args=(job, inp, target),
-                             daemon=True).start()
-        pending.append((lab, job))
+        key = ecomp_options[lab].replace(".ecomp.json", ".smiles.json")
+        entry = jobs.get(key)
+        snap = _job_snapshot(entry) if entry else None
+        # Start when there is no job yet, or when one finished cleanly but its
+        # output is gone (e.g. deleted). A failed job is NOT restarted on its
+        # own: this runs every second, so a deterministic failure would loop.
+        if entry is None or (snap.get("finished") and not snap.get("error")
+                             and not Path(key).exists()):
+            row = st.session_state.rows[combo[0]]
+            _start_smiles_job(jobs, key, Input(
+                path=str(row["path"]), dataset=row["dataset"], name=row["name"]))
+            snap = {"stage": "load_db", "done": 0, "total": 0}
+        pending.append((lab, snap))
     return pending
 
 
@@ -715,7 +745,7 @@ with tab_dashboard:
                             st.error(f"{lab}: {job['error']}")
                             continue
                         f = _job_fraction(job)
-                        what = ("Loading" if job.get("stage") == "load_db"
+                        what = ("Loading" if job.get("stage", "load_db") == "load_db"
                                 else "SMILES")
                         st.progress(f, text=(
                             f"**{lab}** · {what} {job.get('done', 0):,}"
