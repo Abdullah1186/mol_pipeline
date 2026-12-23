@@ -392,7 +392,11 @@ class DashboardNoveltyTest(unittest.TestCase):
             at.run()
             # No geometry toggle to turn off: the dashboard never measures
             # geometry during a filter run.
-            at.text_input(key="dash_ref_path").set_value(str(ref_path))
+            #
+            # The reference is an upload, and AppTest cannot drive a
+            # file_uploader -- which is exactly why the saved path lives
+            # in session state rather than being read off the widget.
+            at.session_state["reference_file"] = str(ref_path)
             at.run()
 
             # With a path set, the novel filter unlocks.

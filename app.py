@@ -71,6 +71,13 @@ if "filter_job" not in st.session_state:
     st.session_state.filter_job = None        # dict while a pipeline run is in flight
 if "last_filter_error" not in st.session_state:
     st.session_state.last_filter_error = None
+if "reference_file" not in st.session_state:
+    # Path to the uploaded reference set, or None. Session state rather
+    # than the widget: a file_uploader hands back its file on every
+    # rerun, and re-writing a 7 MB (or 155 MB) upload each time is pure
+    # waste. It is also the only part AppTest can drive, since it has no
+    # file_uploader support.
+    st.session_state.reference_file = None
 
 
 def _wipe_session() -> None:
@@ -82,6 +89,7 @@ def _wipe_session() -> None:
     st.session_state.last_filter_run = None
     st.session_state.filter_job = None
     st.session_state.last_filter_error = None
+    st.session_state.reference_file = None
 
 
 # ---------------------------------------------------------------------------
@@ -515,25 +523,42 @@ with st.sidebar:
     # it rather than below them.
     # ----------------------------------------------------------------
     st.markdown("### Reference set")
-    st.caption("Novelty is measured against this. Leave blank to skip it.")
-    ref_path = st.text_input(
-        "Path", value="", key="dash_ref_path",
-        placeholder="…/qm9_raw.smiles.json",
-        help="A *.smiles.json written by an earlier run (instant to "
-             "load), or an ASE *.db (parsing QM9's 130k molecules costs "
-             "about 24 s). Prefer the JSON.",
+    st.caption("Novelty is measured against this. Leave empty to skip it.")
+    # An upload, not a path: the deployed container has no filesystem the
+    # user can browse, so a path box is unusable there.
+    _ref_up = st.file_uploader(
+        "Reference file", type=["json", "db"], key="dash_ref_upload",
+        help="A *.smiles.json (QM9 is ~7 MB — strongly preferred) or an "
+             "ASE *.db (QM9 is 155 MB and costs ~25 s to parse on every "
+             "cold start). Any pipeline run writes <name>_raw.smiles.json, "
+             "which is exactly this format.",
     )
-    ref_path = ref_path.strip()
+    if _ref_up is not None:
+        _dest = Path(st.session_state.session_dir) / f"reference_{_ref_up.name}"
+        # Written once: the uploader re-offers the same file every rerun.
+        if not _dest.exists() or _dest.stat().st_size != _ref_up.size:
+            _dest.write_bytes(_ref_up.getbuffer())
+        st.session_state.reference_file = str(_dest)
+
+    ref_path = st.session_state.reference_file or ""
     reference_selected: Reference | None = None
     ref_problem: str | None = None
     if ref_path:
         if not Path(ref_path).exists():
-            ref_problem = "No such file."
+            ref_problem = "The uploaded reference is no longer on disk."
+            st.session_state.reference_file = None
         elif not (ref_path.endswith(".json") or ref_path.endswith(".db")):
             ref_problem = "Must be a *.smiles.json or an ASE *.db."
     if ref_problem:
         st.caption(f":red[{ref_problem}]")
     elif ref_path:
+        _mb = Path(ref_path).stat().st_size / 1e6
+        st.caption(f"Using `{Path(ref_path).name}` ({_mb:,.1f} MB)")
+        if st.button("Remove reference", key="dash_ref_clear",
+                     width="stretch"):
+            Path(ref_path).unlink(missing_ok=True)
+            st.session_state.reference_file = None
+            st.rerun()
         ref_dataset = st.selectbox(
             "Reference dataset", ["qm9", "drugs"], key="dash_ref_dataset",
             help="Atom encoder used when the path is a .db. Ignored for JSON.")
