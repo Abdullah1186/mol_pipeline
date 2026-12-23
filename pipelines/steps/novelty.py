@@ -40,12 +40,46 @@ is a bigger chance of a close match. Near-duplicate rates are therefore
 only comparable between runs that used the same `max_molecules`, which
 is why `n_used`/`subsampled` are recorded alongside them. `novelty`
 itself is exact: strict matching uses the whole reference set.
+
+Fidelity and coverage: the two directions of the same matrix
+------------------------------------------------------------
+The Tanimoto scan builds the full generated x reference similarity
+matrix one row at a time. Two different numbers come out of it:
+
+  fidelity  `max_ref_tanimoto` -- each generated molecule's nearest
+            reference neighbour. The ROW maxima. High means "the
+            reference already had something like this".
+  coverage  `max_gen_tanimoto` -- each reference molecule's nearest
+            generated neighbour. The COLUMN maxima. High means "the
+            generated set reached this part of the space".
+
+Coverage is free: it is an elementwise max over the row the scan has
+already computed, so it costs one float array and one vectorised max
+per molecule. No second scan and no extra similarity comparisons.
+
+**Coverage is the more robust of the two axes.** Near-duplication rises
+with `max_molecules` (2.9% at 5,000 reference molecules, 8.1% at
+20,000) because each generated molecule takes a max over more
+candidates, so the value can only increase as the reference grows.
+Coverage does not behave that way: each reference molecule's
+`max_gen_tanimoto` is a max over the *generated* set, which is fixed,
+and `max_molecules` only decides which reference molecules get
+evaluated. Since the sample is drawn with a fixed seed from the sorted
+SMILES, coverage is an unbiased estimate of coverage against the full
+reference set, while near-duplication is not comparable across sample
+sizes at all.
+
+Together they separate three failure modes a single novelty number
+cannot tell apart: memorising a narrow slice (high near-duplication,
+low coverage), exploring narrowly (low near-duplication, low coverage),
+and exploring broadly (low near-duplication, high coverage).
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 from rdkit import DataStructs
 
 from ..context import RunContext
@@ -57,7 +91,8 @@ class Novelty(Step):
     name = "novelty"
     inputs = ("db_smiles", "is_valid", "is_unique", "fingerprints")
     outputs = ("is_novel", "novelty", "novel_count",
-               "max_ref_tanimoto", "near_dup_count", "near_dup_fraction")
+               "max_ref_tanimoto", "near_dup_count", "near_dup_fraction",
+               "max_gen_tanimoto", "coverage_count", "coverage_fraction")
 
     def run(self, ctx: RunContext, *, db_smiles, is_valid, is_unique,
             fingerprints, **_: Any) -> dict[str, Any]:
@@ -71,6 +106,9 @@ class Novelty(Step):
                 "max_ref_tanimoto": [None] * n,
                 "near_dup_count": 0,
                 "near_dup_fraction": 0.0,
+                "max_gen_tanimoto": [],
+                "coverage_count": 0,
+                "coverage_fraction": 0.0,
             }
 
         unique_count = sum(is_unique)
@@ -87,30 +125,43 @@ class Novelty(Step):
         # --- near-duplicate: max Tanimoto to the reference --------------
         ref_fps = reference_fingerprints(
             ref.path, ref.dataset, ref.max_molecules)
+        # `ref_list` is hoisted out of the loop: list(ref_fps.fps) inside it
+        # copied a 20,000-element tuple once per generated molecule.
+        ref_list = list(ref_fps.fps)
+        n_ref = len(ref_list)
         max_ref_tanimoto: list[float | None] = [None] * n
+        # Column maxima of the same matrix, accumulated as it is produced.
+        max_gen_tanimoto = np.zeros(n_ref, dtype=float)
         near_dup_count = 0
-        if ref_fps.fps:
+        if ref_list:
             # Only the population the metric is defined over; the scan is
             # the expensive part and duplicates would add nothing.
             todo = [i for i in range(n)
                     if is_valid[i] and is_unique[i] and fingerprints[i] is not None]
             for k, i in enumerate(todo, start=1):
-                sims = DataStructs.BulkTanimotoSimilarity(
-                    fingerprints[i], list(ref_fps.fps))
-                best = max(sims) if sims else 0.0
+                sims = np.asarray(
+                    DataStructs.BulkTanimotoSimilarity(fingerprints[i], ref_list))
+                best = float(sims.max()) if sims.size else 0.0
                 max_ref_tanimoto[i] = best
                 if best >= ref.tanimoto_threshold:
                     near_dup_count += 1
+                if sims.size:
+                    np.maximum(max_gen_tanimoto, sims, out=max_gen_tanimoto)
                 ctx.tick("novelty", k, len(todo))
         near_dup_fraction = near_dup_count / unique_count if unique_count else 0.0
+        coverage_count = int((max_gen_tanimoto >= ref.tanimoto_threshold).sum())
+        coverage_fraction = coverage_count / n_ref if n_ref else 0.0
 
         print(f"Novelty over {unique_count} unique molecules: {novelty * 100:.2f}%"
               f"  (reference: {len(ref_smiles)} molecules)")
-        if ref_fps.fps:
+        if ref_list:
             note = (f", sampled {ref_fps.n_used} of {ref_fps.n_total}"
                     if ref_fps.subsampled else "")
             print(f"Near-duplicates at Tanimoto >= {ref.tanimoto_threshold}: "
                   f"{near_dup_count} ({near_dup_fraction * 100:.2f}%){note}")
+            print(f"Coverage at Tanimoto >= {ref.tanimoto_threshold}: "
+                  f"{coverage_count} of {n_ref} reference molecules "
+                  f"({coverage_fraction * 100:.2f}%)")
 
         return {
             "is_novel": is_novel,
@@ -119,4 +170,7 @@ class Novelty(Step):
             "max_ref_tanimoto": max_ref_tanimoto,
             "near_dup_count": near_dup_count,
             "near_dup_fraction": near_dup_fraction,
+            "max_gen_tanimoto": [float(v) for v in max_gen_tanimoto],
+            "coverage_count": coverage_count,
+            "coverage_fraction": coverage_fraction,
         }

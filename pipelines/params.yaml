@@ -7,10 +7,15 @@
 #   valid          - keep only RDKit-sanitisable molecules
 #   unique         - keep first occurrence per SMILES (requires valid)
 #   even_electrons - drop molecules with odd total electron count
+#   novel          - keep only molecules absent from the reference set.
+#                    Needs the `reference:` block below: with no
+#                    reference every molecule is measured as not-novel,
+#                    so this would empty the output DB.
 filters:
   valid: true
   unique: true
   even_electrons: false
+  novel: false
 
 # Source DBs to process.
 inputs:

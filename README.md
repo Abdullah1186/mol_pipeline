@@ -9,13 +9,20 @@ Python data pipeline and a Streamlit dashboard.
 Given one or more ASE `.db` files of generated molecules, the pipeline:
 
 - Scores each molecule for **Validity** (RDKit sanitisable), **Uniqueness**
-  (last-SMILES-wins), and **Novelty** against a configured reference set.
+  (last-SMILES-wins), and **Novelty** against a configured reference set —
+  both strictly (exact canonical-SMILES match) and by ECFP4 Tanimoto, in
+  **both directions**: *fidelity* (each generated molecule's nearest
+  reference neighbour) and *coverage* (each reference molecule's nearest
+  generated neighbour). The two separate "memorises a narrow slice" from
+  "explores narrowly" from "explores broadly", which one novelty number
+  cannot.
 - Measures **geometry**: PoseBusters' twelve structural checks, per-bond
   deviation from reference lengths, aromatic-ring planarity, and MMFF
   strain energy — each summarised with p5/p25/p50/p75/p95, not just a
   mean, because these distributions are long-tailed.
-- Lets you keep any combination of Valid / Unique / Even-electron
-  molecules.
+- Lets you keep any combination of Valid / Unique / Even-electron /
+  Novel molecules. (Novel needs a reference set: without one every
+  molecule measures as not-novel, so the filter would empty the output.)
 - Writes a filtered `.db`, a per-DB metrics CSV, and two JSON summaries
   per DB — `*.smiles.json` and `*.ecomp.json` (per-molecule elemental
   composition + a running total).
@@ -70,13 +77,15 @@ pipelines/                The data pipeline (CLI-driven, library-usable)
     scan_odd_e.py         Count odd-electron molecules
     evaluate.py           SMILES + V/U measurement, per-mol flags, cached SMILES
     fingerprint.py        ECFP4 (2048 bits) per molecule, pooled
-    novelty.py            Strict + near-duplicate novelty vs the reference set
+    novelty.py            Strict + near-duplicate novelty vs the reference set,
+                          plus reference coverage (the same matrix's column maxima)
     compute_geometry.py   PoseBusters, bond deviations, planarity, strain; pooled
     apply_filters.py      AND the user-selected criteria into one mask
     write_db.py           Write kept molecules to a new ASE .db
     write_jsons.py        Emit smiles.json + ecomp.json
     write_metrics.py      Append a CSV row
     write_geometry.py     Emit <name>_geometry.json + <name>_bonds.csv
+    write_novelty.py      Emit <name>_novelty.json (both Tanimoto directions)
 
 plots/                    Matplotlib renderers (library, no Streamlit coupling)
   ecomp_bar.py            Average atom proportion per molecule (grouped bar)
@@ -84,6 +93,7 @@ plots/                    Matplotlib renderers (library, no Streamlit coupling)
   atoms_weight.py         Atom-count and molecular-weight KDE curves
   functional_groups.py    Functional groups, ring types, saturation, IHD
   geometry.py             PoseBusters pass rates, bond deviation, planarity, strain
+  novelty.py              Fidelity/coverage distributions, scatter, threshold sweep
   registry.py             PLOTS (molecule-backed) + ARTIFACT_PLOTS (file-backed)
 
 baselines/                Reference CSVs for the pipeline parity gate

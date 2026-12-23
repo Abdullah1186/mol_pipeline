@@ -27,7 +27,7 @@ import streamlit as st
 from ase.data import atomic_masses, atomic_numbers
 from ase.db import connect
 
-from pipelines.config import FilterFlags, Input, Params, dump_params
+from pipelines.config import FilterFlags, Input, Params, Reference, dump_params
 from pipelines.jobs import read_state
 from pipelines.workers import log_once
 from pipelines.quick import generate_raw_jsons
@@ -40,6 +40,7 @@ from plots.element_dist import _available_elements, element_distribution
 # module-level guard is what keeps it to a single line.
 log_once("streamlit server")
 from plots import geometry as geom_plots
+from plots import novelty as nov_plots
 from plots.functional_groups import (
     PRESET_GROUPS, instance_counts, instances_barplot, ihd_barplot,
     load_mols, misc_stats, ring_types_plot,
@@ -236,6 +237,16 @@ _collect_geometry(GEOMETRY_DIR, geometry_options, bonds_options)
 if st.session_state.last_filter_run is not None:
     _collect_geometry(Path(st.session_state.last_filter_run["output_dir"]),
                       geometry_options, bonds_options)
+
+
+# Novelty artifacts: {label: path}. Unlike geometry there is no
+# standalone job for these -- the Tanimoto scan needs the reference set,
+# which is a filter-run parameter, so they only appear after a run.
+novelty_options: dict[str, str] = {}
+if st.session_state.last_filter_run is not None:
+    _nd = Path(st.session_state.last_filter_run["output_dir"])
+    for _p in sorted(_nd.glob("*_novelty.json")):
+        novelty_options[_p.name[: -len("_novelty.json")]] = str(_p)
 
 
 def _smiles_path(label: str) -> str | None:
@@ -471,6 +482,60 @@ with st.sidebar:
         st.rerun()
 
     st.divider()
+    # ----------------------------------------------------------------
+    # Reference set. Everything novelty is a prerequisite for: with no
+    # reference, Novelty returns all zeros, the CSV's Novel/Novelty
+    # columns read 0, Fingerprint short-circuits, and the novelty plots
+    # render empty. So it sits above the filter criteria that depend on
+    # it rather than below them.
+    # ----------------------------------------------------------------
+    st.markdown("### Reference set")
+    st.caption("Novelty is measured against this. Leave blank to skip it.")
+    ref_path = st.text_input(
+        "Path", value="", key="dash_ref_path",
+        placeholder="…/qm9_raw.smiles.json",
+        help="A *.smiles.json written by an earlier run (instant to "
+             "load), or an ASE *.db (parsing QM9's 130k molecules costs "
+             "about 24 s). Prefer the JSON.",
+    )
+    ref_path = ref_path.strip()
+    reference_selected: Reference | None = None
+    ref_problem: str | None = None
+    if ref_path:
+        if not Path(ref_path).exists():
+            ref_problem = "No such file."
+        elif not (ref_path.endswith(".json") or ref_path.endswith(".db")):
+            ref_problem = "Must be a *.smiles.json or an ASE *.db."
+    if ref_problem:
+        st.caption(f":red[{ref_problem}]")
+    elif ref_path:
+        ref_dataset = st.selectbox(
+            "Reference dataset", ["qm9", "drugs"], key="dash_ref_dataset",
+            help="Atom encoder used when the path is a .db. Ignored for JSON.")
+        ref_threshold = st.slider(
+            "Tanimoto threshold", min_value=0.5, max_value=1.0, value=0.9,
+            step=0.01, key="dash_ref_threshold",
+            help="At or above this, a generated molecule counts as a "
+                 "near-duplicate of the reference (and a reference "
+                 "molecule counts as covered).")
+        ref_all = st.checkbox(
+            "Use all reference molecules", value=False, key="dash_ref_all",
+            help="Off: sample the reference for the Tanimoto scan. The "
+                 "scan is linear in sample size, so this is the cost knob.")
+        ref_max = None
+        if not ref_all:
+            ref_max = int(st.number_input(
+                "Max reference molecules", min_value=100, max_value=1_000_000,
+                value=20000, step=1000, key="dash_ref_max",
+                help="Near-duplicate rates are only comparable between "
+                     "runs that used the same value (2.9% at 5,000, 8.1% "
+                     "at 20,000). Coverage is not affected this way."))
+        reference_selected = Reference(
+            path=ref_path, dataset=ref_dataset,
+            tanimoto_threshold=ref_threshold, max_molecules=ref_max,
+        )
+
+    st.divider()
     st.markdown("### Filter criteria")
     f_valid = st.checkbox("Validity", value=True,
                           help="Keep RDKit-sanitisable mols.")
@@ -480,8 +545,17 @@ with st.sidebar:
         f_unique = False
     f_even = st.checkbox("Even electrons", value=False,
                          help="Drop odd-electron molecules.")
+    # Disabled without a reference, the same way Uniqueness is disabled
+    # without Validity: is_novel is all-False then, so ticking it would
+    # delete every molecule in the set.
+    f_novel = st.checkbox(
+        "Novelty", value=False, disabled=reference_selected is None,
+        help="Keep only molecules absent from the reference set. "
+             "Needs a reference path above.")
+    if reference_selected is None:
+        f_novel = False
     filters_selected = FilterFlags(valid=f_valid, unique=f_unique,
-                                   even_electrons=f_even)
+                                   even_electrons=f_even, novel=f_novel)
     f_geometry = st.checkbox(
         "Compute geometry", value=True,
         help="PoseBusters checks, bond deviations, ring planarity and "
@@ -528,6 +602,17 @@ with st.sidebar:
         key="dash_show_geom",
         help="Measured on the raw molecules in the background the first "
              "time you tick this; no filter run needed. Cached afterwards.",
+    )
+    # Unlike geometry there is no standalone job: the scan needs the
+    # reference set, which is a filter-run parameter.
+    show_nov = st.checkbox(
+        "Novelty (fidelity & coverage)",
+        value=False, disabled=not novelty_options,
+        key="dash_show_nov",
+        help=("Set a reference path above and run the filter pipeline to "
+              "produce these." if not novelty_options else
+              "Nearest-neighbour similarity to the reference set, in "
+              "both directions."),
     )
 
     st.markdown("### Datasets to compare")
@@ -595,6 +680,27 @@ with st.sidebar:
             if _keys:
                 geom_bond_key = st.selectbox("Bond type", _keys,
                                              key="dash_geom_bond")
+
+    nov_picked: list = []
+    nov_threshold = None
+    nov_direction = "fidelity"
+    if show_nov and novelty_options:
+        st.markdown("### Novelty plots")
+        _nlabels = st.multiselect(
+            "Runs", options=list(novelty_options),
+            default=list(novelty_options), key="dash_nov_runs")
+        nov_picked = [(lab, novelty_options[lab]) for lab in _nlabels]
+        # Recomputed from the stored per-molecule vectors, so the cutoff
+        # can be moved without re-running the scan.
+        nov_threshold = st.slider(
+            "Scatter threshold", min_value=0.5, max_value=1.0, value=0.9,
+            step=0.01, key="dash_nov_threshold",
+            help="Re-cuts the stored similarities; no re-run needed.")
+        nov_direction = st.radio(
+            "Sweep direction", ["fidelity", "coverage"], horizontal=True,
+            key="dash_nov_direction",
+            help="Coverage is far less threshold-sensitive, so the two "
+                 "are drawn one at a time rather than eight lines at once.")
 
     fg_name, fg_smarts = None, None
     if show_fg and not _plot_controls_disabled:
@@ -719,6 +825,7 @@ with tab_filter:
             output_dir=str(run_dir),
             metrics_csv=str(run_dir / "molecular_metrics.csv"),
             artifacts_dir=str(run_dir / "artifacts"),
+            reference=reference_selected,
             geometry=f_geometry,
         )
         st.session_state.last_filter_error = None
@@ -889,6 +996,21 @@ with tab_filter:
                                                      geom_bond_key),
               "bond_deviation.png", "dl_bonds")
 
+    def _render_nov_paired() -> None:
+        _show("Fidelity & coverage distributions",
+              nov_plots.paired_distributions(nov_picked),
+              "novelty_distributions.png", "dl_nov_dist", size=(9.0, 4.2))
+
+    def _render_nov_scatter() -> None:
+        _show("Fidelity vs coverage",
+              nov_plots.fidelity_coverage(nov_picked, nov_threshold),
+              "fidelity_coverage.png", "dl_nov_fc")
+
+    def _render_nov_sweep() -> None:
+        _show(f"Threshold sweep — {nov_direction}",
+              nov_plots.threshold_sweep(nov_picked, nov_direction),
+              "threshold_sweep.png", "dl_nov_sweep")
+
     _smiles_pending = (
         _ensure_smiles([lab for lab, _ in picked_series])
         if (show_fg or show_misc) and picked_series else []
@@ -903,6 +1025,12 @@ with tab_filter:
         _tiles.append(_render_strain)
         if geom_bonds_picked and geom_bond_key:
             _tiles.append(_render_bonds)
+    if show_nov and nov_picked:
+        # The scatter first: it is the headline, and the other two are
+        # what it is read against.
+        _tiles.append(_render_nov_scatter)
+        _tiles.append(_render_nov_paired)
+        _tiles.append(_render_nov_sweep)
     if not _smiles_pending:
         if show_fg and picked_series and fg_smarts:
             _tiles.append(_render_fg)

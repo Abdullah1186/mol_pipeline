@@ -22,14 +22,20 @@ class FilterFlags:
     - unique:         among valid mols, keep the first occurrence of each SMILES
                       (requires valid=True; meaningless otherwise)
     - even_electrons: drop molecules whose sum of atomic numbers is odd
+    - novel:          keep only molecules absent from the reference set
+                      (exact canonical-SMILES match)
 
-    Novelty is intentionally absent — the pipeline doesn't load a
-    reference SMILES set yet, so novelty is measured-as-0 and cannot be
-    filtered on.
+    `novel` needs a configured `Params.reference`: `Novelty` runs at step
+    3c, before `apply_filters` at step 4, but with no reference it
+    returns `is_novel` all-False, so filtering on it would delete every
+    molecule. The UI keeps the checkbox disabled until a reference path
+    is given; on the CLI, setting `filters.novel` without a
+    `reference:` block is a user error that empties the output DB.
     """
     valid: bool = True
     unique: bool = True
     even_electrons: bool = False
+    novel: bool = False
 
     def applied_label(self) -> str:
         """Comma-joined names of the active filters, for the CSV row."""
@@ -37,6 +43,7 @@ class FilterFlags:
         if self.valid: parts.append("valid")
         if self.unique: parts.append("unique")
         if self.even_electrons: parts.append("even_e")
+        if self.novel: parts.append("novel")
         return ",".join(parts) if parts else "none"
 
 
@@ -126,6 +133,7 @@ def load_params(path: str | Path) -> Params:
             valid=bool(f.get("valid", True)),
             unique=bool(f.get("unique", True)),
             even_electrons=bool(f.get("even_electrons", False)),
+            novel=bool(f.get("novel", False)),
         ),
         inputs=inputs,
         output_dir=str(raw["output_dir"]),

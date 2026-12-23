@@ -23,19 +23,18 @@ COPY . .
 # Railway / Render inject $PORT; default to 8501 for local docker run.
 ENV PORT=8501
 
-# Pool worker ceiling for the deployed container.
+# Pool sizing is left to pipelines/workers.py, which reads the cgroup
+# CPU quota and memory limit. Verified on Railway, where it reports:
 #
-# pipelines/workers.py sizes pools from the cgroup CPU and memory limits,
-# but if the runtime does not expose those files where expected it sees
-# "no limit" and falls back to the core count - which inside a container
-# is the HOST's, not ours. That is what spawned a pool big enough to kill
-# the server with "can't start new thread".
+#   host_cpus=48  cgroup_cpu_quota=8.0  cgroup_memory=7629MB  usable_cpus=8
 #
-# So state the bound explicitly here rather than relying on detection.
-# Raise it to match the instance: roughly one worker per 600 MB of RAM
-# and per vCPU (so 8 GB / 8 vCPU -> 8). The startup log line beginning
-# "[workers]" prints what was detected and what is actually in use.
-ENV MOL_PIPELINE_WORKERS=2
+# Note host_cpus=48 against a quota of 8: a bare multiprocessing.Pool()
+# asks os.cpu_count() and would spawn 48 torch+RDKit+PoseBusters workers
+# into an 8-vCPU container, which is what killed the server with
+# "RuntimeError: can't start new thread".
+#
+# Set MOL_PIPELINE_WORKERS to override detection on a host where it does
+# not work; the "[workers]" line logged at startup shows what was found.
 EXPOSE 8501
 
 # --server.address=0.0.0.0 so the host can reach us; --server.headless=true

@@ -35,3 +35,8 @@ diagnosis_smiles.py
 build/
 dist/
 *.egg-info/
+
+# Reference sets for novelty. QM9 is 155 MB as an ASE .db and the
+# derived *.smiles.json is a few MB; both are inputs, not source.
+qm9_smiles.db
+*_reference.smiles.json

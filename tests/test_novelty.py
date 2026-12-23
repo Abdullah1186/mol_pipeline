@@ -200,6 +200,104 @@ class NoveltyStepTest(unittest.TestCase):
         self.assertEqual(out["novel_count"], sum(out["is_novel"]))
         self.assertEqual(out["novel_count"], len(GROUP_A))
 
+    # --- coverage: the column maxima of the same matrix ---------------
+    def test_coverage_matches_a_brute_force_column_max(self):
+        """The accumulator pinned against a naive full-matrix reduction.
+
+        This is the test that matters: `max_gen_tanimoto` is built
+        incrementally with np.maximum as the rows are produced, so a
+        slip there would be invisible in every other assertion.
+        """
+        from rdkit import DataStructs
+
+        ref = self._ref_json(GROUP_A[:2] + GROUP_B)
+        ev, out = self._run(ref)
+        ref_fps = reference_fingerprints(ref.path, ref.dataset,
+                                         ref.max_molecules)
+        fps = Fingerprint().run(
+            _ctx(self.tmp, Input(path=str(self.gen_db), dataset="qm9",
+                                 name="gen"), ref),
+            db_smiles=ev["db_smiles"])["fingerprints"]
+
+        # The same population the step scans: valid, unique, fingerprinted.
+        todo = [i for i in range(len(ev["db_smiles"]))
+                if ev["is_valid"][i] and ev["is_unique"][i]
+                and fps[i] is not None]
+        matrix = [DataStructs.BulkTanimotoSimilarity(fps[i], list(ref_fps.fps))
+                  for i in todo]
+        want = [max(col) for col in zip(*matrix)]
+
+        self.assertEqual(len(out["max_gen_tanimoto"]), len(want))
+        for j, (got, exp) in enumerate(zip(out["max_gen_tanimoto"], want)):
+            self.assertAlmostEqual(got, exp, places=12, msg=f"column {j}")
+
+    def test_vector_lengths_are_the_two_different_denominators(self):
+        """Fidelity is per generated molecule, coverage per reference one.
+        Mixing them up is the easy mistake these plots could make."""
+        # A reference deliberately a different size from the generated
+        # set (8 vs 4), so a swapped length cannot pass by coincidence.
+        ref = self._ref_json(GROUP_A + GROUP_B)
+        ev, out = self._run(ref)
+        ref_fps = reference_fingerprints(ref.path, ref.dataset,
+                                         ref.max_molecules)
+        self.assertEqual(len(out["max_ref_tanimoto"]), len(ev["db_smiles"]))
+        self.assertEqual(len(out["max_gen_tanimoto"]), len(ref_fps.fps))
+        self.assertNotEqual(len(out["max_ref_tanimoto"]),
+                            len(out["max_gen_tanimoto"]))
+
+    def test_coverage_is_stable_across_sample_sizes_and_near_dup_is_not(self):
+        """The asymmetry, on a fixture where every reference molecule has
+        an exact generated neighbour.
+
+        Coverage is a max over the *generated* set, which is fixed, so
+        shrinking the reference sample does not move it. Near-duplication
+        is a max over the *reference* set, so it does.
+        """
+        # Reference = the generated set plus molecules it does not contain.
+        # Every reference molecule drawn from GROUP_A is covered exactly;
+        # the GROUP_B ones never are.
+        ref_all = self._ref_json(GROUP_A + GROUP_B)
+        _, big = self._run(replace(ref_all, max_molecules=None))
+        self.assertEqual(big["coverage_fraction"],
+                         len(GROUP_A) / len(GROUP_A + GROUP_B))
+
+        # Shrink the sample. Each reference molecule's coverage value is a
+        # max over the *generated* set, which did not change, so every
+        # value in the smaller run must be one the full run also produced.
+        ref_mod.clear_cache()
+        _, small = self._run(replace(ref_all, max_molecules=4))
+        self.assertEqual(len(small["max_gen_tanimoto"]), 4)
+        full_vals = list(big["max_gen_tanimoto"])
+        for v in small["max_gen_tanimoto"]:
+            self.assertTrue(
+                any(abs(v - w) < 1e-12 for w in full_vals),
+                f"coverage value {v} appeared only in the subsampled run")
+
+        # Near-duplication, by contrast, is a max over the *reference*
+        # set, so shrinking the sample moves it. Counts, not fractions:
+        # the denominator (unique_count) is the same either way.
+        self.assertLess(small["near_dup_count"], big["near_dup_count"])
+        self.assertEqual(big["near_dup_count"], len(GROUP_A))
+
+    def test_hoisting_left_fidelity_unchanged(self):
+        """The numpy rewrite must not move max_ref_tanimoto: an exact
+        reference match is 1.0 and a disjoint one is below threshold."""
+        _, same = self._run(self._ref_json(GROUP_A))
+        self.assertEqual([t for t in same["max_ref_tanimoto"] if t is not None],
+                         [1.0] * len(GROUP_A))
+        ref_mod.clear_cache()
+        _, other = self._run(self._ref_json(GROUP_B))
+        for t in other["max_ref_tanimoto"]:
+            if t is not None:
+                self.assertGreaterEqual(t, 0.0)
+                self.assertLess(t, 0.9)
+
+    def test_no_reference_gives_empty_coverage(self):
+        _, out = self._run(None)
+        self.assertEqual(out["max_gen_tanimoto"], [])
+        self.assertEqual(out["coverage_count"], 0)
+        self.assertEqual(out["coverage_fraction"], 0.0)
+
     def test_threshold_moves_the_near_duplicate_count(self):
         """max_ref_tanimoto is continuous, so the threshold can be varied
         after the fact."""

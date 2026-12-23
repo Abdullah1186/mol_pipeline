@@ -17,7 +17,7 @@ from rdkit.Chem import rdFingerprintGenerator
 
 RDLogger.DisableLog("rdApp.*")  # invalid SMILES are part of the fixture
 
-from pipelines.config import FilterFlags, Input, Params
+from pipelines.config import FilterFlags, Input, Params, Reference
 from pipelines.context import RunContext
 from pipelines.manifest import Manifest
 from pipelines.steps import fingerprint as fp_mod
@@ -30,10 +30,23 @@ SMILES = [
 ]
 
 
-def make_ctx(tmp: Path) -> RunContext:
+# Never loaded: Fingerprint only tests `reference is not None`.
+_SENTINEL_REF = Reference(path="unused-by-fingerprint.smiles.json", dataset="qm9")
+
+
+def make_ctx(tmp: Path, reference: Reference | None = _SENTINEL_REF) -> RunContext:
+    """A context with a reference configured by default.
+
+    Fingerprint short-circuits to all-None when `params.reference is
+    None`, because Novelty is its only consumer and skips it too. Every
+    test about the fingerprints themselves therefore needs a reference
+    present; the step only checks that it is not None and never loads
+    it, so a path that does not exist is honest here.
+    """
     inp = Input(path="x", dataset="qm9", name="x")
     params = Params(filters=FilterFlags(), inputs=(inp,), output_dir=str(tmp),
-                    metrics_csv=str(tmp / "m.csv"), artifacts_dir=str(tmp))
+                    metrics_csv=str(tmp / "m.csv"), artifacts_dir=str(tmp),
+                    reference=reference)
     return RunContext(run_id="t", params=params,
                       manifest=Manifest(run_id="t", params_hash="t",
                                         artifacts_dir=tmp),
@@ -74,6 +87,17 @@ class FingerprintTest(unittest.TestCase):
         # Same SMILES at two positions -> same fingerprint.
         self.assertEqual(bits(fps[0]), bits(fps[-1]))
         self.assertNotEqual(bits(fps[0]), bits(fps[1]))
+
+    def test_no_reference_skips_the_work(self):
+        """With no reference, Novelty never reads these, so building them
+        is 2048 bits per valid molecule spent for nothing."""
+        ctx = make_ctx(self.tmp, reference=None)
+        out = Fingerprint().execute(ctx, db_smiles=SMILES)
+        self.assertEqual(out["fingerprints"], [None] * len(SMILES))
+
+        # ...and the guard is the only reason: same input, reference set.
+        with_ref = Fingerprint().execute(self.ctx, db_smiles=SMILES)
+        self.assertIsNotNone(with_ref["fingerprints"][0])
 
     def test_pool_and_serial_agree_element_by_element(self):
         """Order preservation: the whole point of imap over map_async."""

@@ -5,7 +5,9 @@ What the runner does per input:
   2. scan_odd_e_before(molecules)         -> odd_before
   3. evaluate(molecules, source_ids)      -> V/U + is_valid + is_unique
   3b. fingerprint(db_smiles)              -> fingerprints (ECFP4)
-  3c. novelty(...)                        -> is_novel, novelty, tanimoto
+  3c. novelty(...)                        -> is_novel, novelty, fidelity +
+                                             coverage Tanimoto vectors
+      write_novelty(...)                  -> <name>_novelty.json
   3d. write_jsons("raw")                  -> <name>_raw.{smiles,ecomp}.json
   3e. compute_geometry(molecules)         -> posebusters + bonds + strain
       write_geometry(...)                 -> <name>_{geometry.json,bonds.csv}
@@ -16,8 +18,12 @@ What the runner does per input:
      write_jsons(filtered)                -> <name>_filtered_*.{smiles,ecomp}.json
   7. write_metrics(...)                   -> csv_path
 
-Geometry never reaches the metrics CSV: its columns are pinned by the
-baseline parity gate, so the new measurements go to their own files.
+Neither geometry nor the near-duplicate/coverage numbers reach the
+metrics CSV: its columns are pinned by the baseline parity gate, so the
+new measurements go to their own files. The CSV's `Novel`/`Novelty`
+columns already exist and do carry real values once a reference is
+configured -- which changes them from 0 and so breaks parity against
+baselines/ by design.
 
 Artifacts flow by *name*: each step declares its `inputs` tuple, the
 runner pulls those names out of the per-pair `bag` dict.
@@ -41,6 +47,7 @@ from .steps.scan_odd_e import ScanOddE
 from .steps.write_db import WriteDB
 from .steps.write_geometry import WriteGeometry
 from .steps.write_jsons import WriteJSONs
+from .steps.write_novelty import WriteNovelty
 from .steps.write_metrics import WriteMetrics, write_header
 from . import catalog
 
@@ -71,6 +78,20 @@ def _run_pair(ctx: RunContext) -> None:
         is_unique=bag["is_unique"], fingerprints=bag["fingerprints"],
     ))
 
+    # The Tanimoto scan is the expensive half of novelty and nothing
+    # downstream reads its output, so persist it before the bag is gone.
+    WriteNovelty().execute(
+        ctx,
+        max_ref_tanimoto=bag["max_ref_tanimoto"],
+        max_gen_tanimoto=bag["max_gen_tanimoto"],
+        is_valid=bag["is_valid"], is_unique=bag["is_unique"],
+        is_novel=bag["is_novel"],
+        near_dup_count=bag["near_dup_count"],
+        near_dup_fraction=bag["near_dup_fraction"],
+        coverage_count=bag["coverage_count"],
+        coverage_fraction=bag["coverage_fraction"],
+    )
+
     # 3d. smiles + ecomp JSONs for the raw molecule set — reuses the SMILES
     # computed in Evaluate so no second RDKit pass.
     WriteJSONs("raw", basename=f"{ctx.input.name}_raw").execute(
@@ -89,6 +110,7 @@ def _run_pair(ctx: RunContext) -> None:
         ctx,
         molecules=bag["molecules"], source_ids=bag["source_ids"],
         is_valid=bag["is_valid"], is_unique=bag["is_unique"],
+        is_novel=bag["is_novel"],
     ))
 
     # 5. odd-e scan on the FINAL kept set (post-filter)

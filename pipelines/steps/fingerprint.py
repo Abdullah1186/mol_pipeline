@@ -8,6 +8,13 @@ rebuilding the molecule.
 `fingerprints` is index-aligned with `db_smiles`, with None wherever the
 molecule was invalid. The objects stay in memory: `Novelty` consumes them
 in the same run, and nothing else needs them on disk yet.
+
+`Novelty` is in fact the *only* consumer anywhere in the repo, and it
+returns before touching them when `ctx.params.reference is None`. So
+with no reference configured this step would build 2048 bits per valid
+molecule for nothing; it short-circuits to all-None instead, mirroring
+the guard `Novelty` already has. Anything added later that reads
+`fingerprints` must either tolerate None or lift this guard.
 """
 
 from __future__ import annotations
@@ -67,6 +74,10 @@ class Fingerprint(Step):
 
     def run(self, ctx: RunContext, *, db_smiles, **_: Any) -> dict[str, Any]:
         n = len(db_smiles)
+        # No reference -> Novelty never reads these, and it is the only
+        # consumer. Skip the work rather than compute it for nothing.
+        if ctx.params.reference is None:
+            return {"fingerprints": [None] * n}
         # pool_size returns 1 when the box cannot afford workers (a small
         # container), in which case serial is the only safe path.
         if n >= POOL_THRESHOLD and pool_size(WORKER_MB) > 1:

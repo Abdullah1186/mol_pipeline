@@ -146,10 +146,11 @@ class PlotTest(unittest.TestCase):
         self.assertEqual(G.colour(len(G.PALETTE)), "#9c9c9c")
 
     def test_registry_entries_point_at_real_callables(self):
-        self.assertEqual(len(ARTIFACT_PLOTS), 4)
+        self.assertEqual(len(ARTIFACT_PLOTS), 7)
         for name, spec in ARTIFACT_PLOTS.items():
             self.assertTrue(callable(spec["render"]), name)
-            self.assertIn(spec["artifact"], ("geometry_json", "bonds_csv"), name)
+            self.assertIn(spec["artifact"],
+                          ("geometry_json", "bonds_csv", "novelty_json"), name)
         self.assertEqual(ARTIFACT_PLOTS["Bond length deviation"]["options"],
                          ("bond_key",))
 

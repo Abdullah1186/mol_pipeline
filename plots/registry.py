@@ -24,7 +24,7 @@ from typing import Callable
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 
-from . import geometry
+from . import geometry, novelty
 
 
 def _atom_count_per_molecule(
@@ -125,5 +125,20 @@ ARTIFACT_PLOTS: dict[str, dict] = {
         "render": geometry.strain_energy_distribution,
         "artifact": "geometry_json",
         "options": (),
+    },
+    "Fidelity & coverage distributions": {
+        "render": novelty.paired_distributions,
+        "artifact": "novelty_json",
+        "options": (),
+    },
+    "Fidelity vs coverage": {
+        "render": novelty.fidelity_coverage,
+        "artifact": "novelty_json",
+        "options": ("threshold",),
+    },
+    "Threshold sweep": {
+        "render": novelty.threshold_sweep,
+        "artifact": "novelty_json",
+        "options": ("direction",),
     },
 }
