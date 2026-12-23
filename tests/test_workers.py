@@ -112,10 +112,46 @@ class PoolSizeTest(unittest.TestCase):
             self.assertEqual(workers.pool_size(600, n_tasks=3), 3)
             self.assertEqual(workers.pool_size(600, n_tasks=0), 1)
 
-    def test_env_override_wins(self):
+    def test_env_override_lowers_the_ceiling(self):
+        """Setting it below what the box could afford is honoured."""
         os.environ["MOL_PIPELINE_WORKERS"] = "2"
-        with fake_cgroup(self.tmp, mem_max=str(128 * 1024 * 1024)):
+        with fake_cgroup(self.tmp, cpu_max="800000 100000",
+                         mem_max=str(64 * 1024 * 1024 * 1024)):
             self.assertEqual(workers.pool_size(600), 2)
+
+    def test_env_override_raises_the_ceiling_past_max_workers(self):
+        """The point of the override on a big node: MAX_WORKERS is the
+        default ceiling, not a hard limit."""
+        os.environ["MOL_PIPELINE_WORKERS"] = "24"
+        with fake_cgroup(self.tmp, cpu_max="3200000 100000",
+                         mem_max=str(256 * 1024 * 1024 * 1024)):
+            self.assertEqual(workers.pool_size(600), 24)
+            self.assertGreater(workers.pool_size(600), workers.MAX_WORKERS)
+
+    def test_env_override_cannot_outvote_the_memory_budget(self):
+        """The bug this replaced: the override returned early, so it
+        skipped the memory check and started workers that did not fit."""
+        os.environ["MOL_PIPELINE_WORKERS"] = "8"
+        with fake_cgroup(self.tmp, cpu_max="800000 100000",
+                         mem_max=str(2 * 1024 * 1024 * 1024)):
+            # 2 GB - 512 MB parent = 1536 MB, i.e. two 600 MB workers.
+            self.assertEqual(workers.pool_size(600), 2)
+        with fake_cgroup(self.tmp, mem_max=str(128 * 1024 * 1024)):
+            self.assertEqual(workers.pool_size(600), 1)
+
+    def test_env_override_cannot_outvote_the_task_count(self):
+        """Same early return also skipped this: 8 workers for 3 chunks."""
+        os.environ["MOL_PIPELINE_WORKERS"] = "8"
+        with fake_cgroup(self.tmp, cpu_max="800000 100000",
+                         mem_max=str(64 * 1024 * 1024 * 1024)):
+            self.assertEqual(workers.pool_size(600, n_tasks=3), 3)
+
+    def test_env_override_is_still_capped_by_cpu_quota(self):
+        """A ceiling, not a command: 24 asked for, 4 vCPU available."""
+        os.environ["MOL_PIPELINE_WORKERS"] = "24"
+        with fake_cgroup(self.tmp, cpu_max="400000 100000",
+                         mem_max=str(256 * 1024 * 1024 * 1024)):
+            self.assertEqual(workers.pool_size(600), 4)
 
     def test_bad_env_override_is_ignored(self):
         os.environ["MOL_PIPELINE_WORKERS"] = "not-a-number"

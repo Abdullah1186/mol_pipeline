@@ -18,8 +18,11 @@ because a worker's cost here is mostly RSS. Returning 1 is a normal
 answer — callers run serially in-process rather than paying spawn cost
 for a single worker.
 
-`MOL_PIPELINE_WORKERS` overrides everything, for when the operator
-knows better than this heuristic.
+`MOL_PIPELINE_WORKERS` replaces the default worker ceiling, for when
+the operator knows better than this heuristic. It is a ceiling, not a
+command: the CPU quota, the memory budget and the task count still
+apply on top of it, so setting it high on a small pod does not start
+workers that cannot fit. Setting it low is always honoured.
 """
 
 from __future__ import annotations
@@ -107,15 +110,23 @@ def pool_size(per_worker_mb: float, n_tasks: int | None = None) -> int:
 
     1 means "do not pool". `n_tasks` caps it: no point starting more
     workers than there are chunks to hand out.
+
+    `MOL_PIPELINE_WORKERS` raises or lowers the default MAX_WORKERS
+    ceiling and nothing else. It deliberately does NOT return early:
+    doing so skipped the memory budget and the task cap below, so
+    `MOL_PIPELINE_WORKERS=8` on a 2 GB pod started 8 workers that did
+    not fit, and started 8 for a job with 3 chunks. Every limit is a
+    minimum, so the smallest one wins however the ceiling is set.
     """
+    ceiling = MAX_WORKERS
     override = os.environ.get("MOL_PIPELINE_WORKERS")
     if override:
         try:
-            return max(1, min(int(override), MAX_WORKERS))
+            ceiling = max(1, int(override))
         except ValueError:
             pass
 
-    size = min(available_cpus(), MAX_WORKERS)
+    size = min(available_cpus(), ceiling)
 
     limit_mb = cgroup_memory_mb()
     if limit_mb is not None:

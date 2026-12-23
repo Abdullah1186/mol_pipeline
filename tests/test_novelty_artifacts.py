@@ -390,9 +390,8 @@ class DashboardNoveltyTest(unittest.TestCase):
             at.session_state["rows"] = {"toyA.db": {
                 "dataset": "qm9", "name": "toyA", "path": sd / "toyA.db"}}
             at.run()
-            # Geometry off: it is 84% of the runtime and nothing here reads it.
-            [c for c in at.checkbox
-             if c.label == "Compute geometry"][0].uncheck()
+            # No geometry toggle to turn off: the dashboard never measures
+            # geometry during a filter run.
             at.text_input(key="dash_ref_path").set_value(str(ref_path))
             at.run()
 

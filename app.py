@@ -213,12 +213,15 @@ if st.session_state.last_filter_run is not None:
 # Geometry artifacts: {label: path}, labelled by the dataset's own name.
 #
 # Two places produce them, and the numbers are identical either way --
-# ComputeGeometry runs at step 3e on the RAW molecule set, before
-# apply_filters, so no filter flag can change them:
-#   * the on-demand geometry job below, writing into the session dir
-#   * a full filter run, writing into its run dir
-# The filter run is read second so it wins on a label collision, being
-# the more recent of the two in practice.
+# Measured by the background job, one per .db, into the session dir.
+# The dashboard's filter runs pass geometry=False, so a run dir never
+# holds geometry and is not searched.
+#
+# Labels match ecomp_options exactly ("<name>_raw", "<name>_filtered_VU"),
+# so a filtered set is just another series in the same multiselect --
+# the same way every other plot compares databases. A filtered .db is an
+# ASE .db like any other, so measuring it needs no new machinery and no
+# join against the raw set.
 GEOMETRY_DIR = Path(st.session_state.session_dir) / "geometry"
 
 
@@ -234,9 +237,26 @@ def _collect_geometry(d: Path, geo: dict, bonds: dict) -> None:
 geometry_options: dict[str, str] = {}
 bonds_options: dict[str, str] = {}
 _collect_geometry(GEOMETRY_DIR, geometry_options, bonds_options)
+
+
+# {label: (db_path, dataset)} for everything geometry CAN be measured on.
+# Built from the same two places ecomp_options is, so the labels agree.
+geometry_sources: dict[str, tuple[str, str]] = {}
+for _fname, _row in st.session_state.rows.items():
+    geometry_sources[f"{_row['name']}_raw"] = (str(_row["path"]), _row["dataset"])
 if st.session_state.last_filter_run is not None:
-    _collect_geometry(Path(st.session_state.last_filter_run["output_dir"]),
-                      geometry_options, bonds_options)
+    _fd = Path(st.session_state.last_filter_run["output_dir"])
+    _by_name = {r["name"]: r for r in st.session_state.rows.values()}
+    for _lab in ecomp_options:
+        if "_filtered_" not in _lab:
+            continue
+        # The ecomp label is the filtered .db's stem, by construction in
+        # runner.py (WriteJSONs uses Path(filtered_db_name(...)).stem).
+        _db = _fd / f"{_lab}.db"
+        _src = _by_name.get(_lab.split("_filtered_")[0])
+        # No .db when a filter kept nothing: WriteDB returns early.
+        if _db.exists() and _src is not None:
+            geometry_sources[_lab] = (str(_db), _src["dataset"])
 
 
 # Novelty artifacts: {label: path}. Unlike geometry there is no
@@ -390,33 +410,38 @@ def _start_geometry_job(jobs: dict, key: str, inp: Input,
     jobs[key] = {"proc": proc, "state": state, "log": log}
 
 
-def _ensure_geometry(energy_check: bool) -> list[tuple[str, dict]]:
-    """Start (once) a geometry job for every uploaded DB without one.
+def _ensure_geometry(energy_check: bool,
+                     labels: list[str]) -> list[tuple[str, dict]]:
+    """Start (once) a geometry job for each selected dataset without one.
+
+    `labels` is what the user picked to compare, so a filtered set is
+    measured the same way and on the same terms as a raw one -- it is an
+    ASE .db like any other. Nothing is measured that is not being looked
+    at, which matters because each job is ~40 s per 20,000 molecules.
 
     Mirrors _ensure_smiles: a failed job is NOT retried automatically,
     because this runs every second and a deterministic failure would
     loop forever. Returns (label, snapshot) for jobs still running or
-    failed; an empty list means every upload has its artifacts.
+    failed; an empty list means everything selected has its artifacts.
     """
     jobs = _geometry_jobs()
     for entry in jobs.values():  # reap exited workers
         _job_snapshot(entry)
     pending = []
-    for fname, row in st.session_state.rows.items():
-        name = row["name"]
-        key = str(GEOMETRY_DIR / f"{name}_geometry.json")
-        # Already measured, by this job or by a filter run.
-        if name in geometry_options:
+    for label in labels:
+        src = geometry_sources.get(label)
+        if src is None or label in geometry_options:
             continue
+        db_path, dataset = src
+        key = str(GEOMETRY_DIR / f"{label}_geometry.json")
         entry = jobs.get(key)
         snap = _job_snapshot(entry) if entry else None
         if entry is None or (snap.get("finished") and not snap.get("error")
                              and not Path(key).exists()):
             _start_geometry_job(jobs, key, Input(
-                path=str(row["path"]), dataset=row["dataset"], name=name),
-                energy_check)
+                path=db_path, dataset=dataset, name=label), energy_check)
             snap = {"stage": "load_db", "done": 0, "total": 0}
-        pending.append((name, snap))
+        pending.append((label, snap))
     return pending
 
 
@@ -556,10 +581,6 @@ with st.sidebar:
         f_novel = False
     filters_selected = FilterFlags(valid=f_valid, unique=f_unique,
                                    even_electrons=f_even, novel=f_novel)
-    f_geometry = st.checkbox(
-        "Compute geometry", value=True,
-        help="PoseBusters checks, bond deviations, ring planarity and "
-             "strain energy. Roughly 3 minutes per 20,000 molecules.")
     st.caption(f"applied = `{filters_selected.applied_label()}`")
 
     st.divider()
@@ -826,7 +847,18 @@ with tab_filter:
             metrics_csv=str(run_dir / "molecular_metrics.csv"),
             artifacts_dir=str(run_dir / "artifacts"),
             reference=reference_selected,
-            geometry=f_geometry,
+            # Never from the UI's filter run. Geometry filters nothing:
+            # ComputeGeometry runs at step 3e on the raw molecule set,
+            # before apply_filters, and no step downstream reads its
+            # output. It was 83% of a run (166s of 200s over four 20k
+            # DBs) for artifacts the run itself never looks at.
+            #
+            # The geometry plot checkbox measures it instead, in a
+            # background job that leaves the rest of the dashboard
+            # usable, and `test_job_numbers_match_the_pipeline` pins the
+            # two paths to identical output. The CLI and library keep
+            # the in-pipeline step: Params.geometry still defaults True.
+            geometry=False,
         )
         st.session_state.last_filter_error = None
         st.session_state.filter_job = _start_filter_job(params, run_dir)
@@ -1018,7 +1050,8 @@ with tab_filter:
     # Ticking the geometry box is what starts the measurement. Untick it
     # and nothing new is launched; jobs already running are left to
     # finish and their artifacts stay cached for next time.
-    _geom_pending = _ensure_geometry(geom_energy) if show_geom else []
+    _geom_pending = (_ensure_geometry(geom_energy, picked_labels)
+                     if show_geom else [])
     if show_geom and geom_picked:
         _tiles.append(_render_pb)
         _tiles.append(_render_planarity)
@@ -1084,7 +1117,7 @@ with tab_dashboard:
         if _geom_pending:
             @st.fragment(run_every=1.0)
             def _geometry_progress() -> None:
-                jobs = _ensure_geometry(geom_energy)
+                jobs = _ensure_geometry(geom_energy, picked_labels)
                 if not jobs:
                     st.rerun(scope="app")  # all done: pick up the artifacts
                 with st.container(border=True):

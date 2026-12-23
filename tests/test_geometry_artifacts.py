@@ -164,15 +164,19 @@ class PlotTest(unittest.TestCase):
 
 
 class DashboardGeometryTest(unittest.TestCase):
-    """A filter run with geometry on also feeds the plots.
+    """A filter run must NOT measure geometry, and the plots still work.
 
-    The box is opt-in (ticking it is what starts a measurement), so the
-    test ticks it. What this covers that the no-filter test does not:
-    artifacts written by a *filter run* are found and plotted, and
-    ticking the box then must NOT launch a redundant job.
+    The dashboard passes `geometry=False` for every filter run: geometry
+    filters nothing (step 3e, raw molecules, no downstream reader) and
+    was 83% of a run's time. Ticking the plot box is what measures it,
+    in a background job.
+
+    What this covers that the no-filter test does not: that a filter run
+    having happened does not change any of it -- the run leaves no
+    geometry artifacts behind, and the job still starts afterwards.
     """
 
-    def test_tiles_appear_after_a_run(self):
+    def test_a_filter_run_does_not_measure_geometry(self):
         from streamlit.testing.v1 import AppTest
 
         at = AppTest.from_file(str(REPO / "app.py"), default_timeout=900)
@@ -195,15 +199,29 @@ class DashboardGeometryTest(unittest.TestCase):
             self.assertIsNone(at.session_state["last_filter_error"])
 
             at.run()
+            # The run itself wrote no geometry: that is the point.
+            run_dirs = [d for d in sd.glob("filter_*") if d.is_dir()]
+            self.assertTrue(run_dirs, "no filter run directory")
+            for d in run_dirs:
+                self.assertEqual(list(d.glob("*_geometry.json")), [],
+                                 "the filter run measured geometry")
+                self.assertEqual(list(d.glob("*_bonds.csv")), [])
+
             box = [c for c in at.checkbox if c.key == "dash_show_geom"][0]
             self.assertFalse(box.disabled)
             box.check()
             at.run()
 
-            # The filter run already measured it; ticking the box must
-            # reuse those artifacts rather than start a second job.
-            self.assertFalse((sd / "geometry").is_dir(),
-                             "a redundant geometry job was launched")
+            # Ticking it starts the background job, which is now the only
+            # path to these artifacts.
+            for _ in range(900):
+                at.run()
+                self.assertFalse(at.exception, [e.value for e in at.exception])
+                if (sd / "geometry" / "toyA_raw_geometry.json").exists():
+                    break
+                time.sleep(0.5)
+            self.assertTrue((sd / "geometry" / "toyA_raw_geometry.json").exists())
+            at.run()
 
             titles = [m.value for m in at.markdown]
             for expected in ("**PoseBusters pass rates**", "**Ring planarity**",
@@ -325,7 +343,71 @@ class DashboardGeometryWithoutFilterTest(unittest.TestCase):
             for expected in ("**PoseBusters pass rates**", "**Ring planarity**",
                              "**Strain energy**"):
                 self.assertIn(expected, titles)
-            self.assertTrue((sd / "geometry" / "Solo_geometry.json").exists())
+            # Labelled like every other plot's series: "<name>_raw".
+            self.assertTrue((sd / "geometry" / "Solo_raw_geometry.json").exists())
+        finally:
+            shutil.rmtree(sd, ignore_errors=True)
+
+
+class DashboardFilteredGeometryTest(unittest.TestCase):
+    """A filtered set is just another series in the compare multiselect.
+
+    No join against the raw measurement and no persisted kept-mask: the
+    filtered .db the run wrote is an ASE .db like any other, so the same
+    background job measures it on the same terms.
+    """
+
+    def test_filtered_db_is_measured_as_its_own_series(self):
+        from streamlit.testing.v1 import AppTest
+
+        at = AppTest.from_file(str(REPO / "app.py"), default_timeout=900)
+        at.run()
+        sd = Path(at.session_state["session_dir"]).resolve()
+        try:
+            make_qm9_db(sd / "toyA.db", repeat=12)
+            at.session_state["rows"] = {"toyA.db": {
+                "dataset": "qm9", "name": "toyA", "path": sd / "toyA.db"}}
+            at.run()
+            at.run()
+            [b for b in at.button if b.key == "filter_section_run"][0].click()
+            at.run()
+            for _ in range(900):
+                at.run()
+                self.assertFalse(at.exception, [e.value for e in at.exception])
+                if at.session_state["filter_job"] is None:
+                    break
+                time.sleep(0.5)
+            self.assertIsNone(at.session_state["last_filter_error"])
+            at.run()
+
+            # Both the raw upload and the filtered output are selectable.
+            picked = at.multiselect(key="dash_datasets").value
+            self.assertIn("toyA_raw", picked)
+            filtered = [p_ for p_ in picked if "_filtered_" in p_]
+            self.assertTrue(filtered, f"no filtered dataset offered: {picked}")
+
+            [c for c in at.checkbox if c.key == "dash_show_geom"][0].check()
+            at.run()
+
+            want = [sd / "geometry" / f"{lab}_geometry.json"
+                    for lab in ["toyA_raw"] + filtered]
+            for _ in range(900):
+                at.run()
+                self.assertFalse(at.exception, [e.value for e in at.exception])
+                if all(w.exists() for w in want):
+                    break
+                time.sleep(0.5)
+            for w in want:
+                self.assertTrue(w.exists(), f"never measured: {w.name}")
+
+            # ...and both show up as series the plots can compare.
+            at.run()
+            runs = at.multiselect(key="dash_geom_runs").value
+            self.assertIn("toyA_raw", runs)
+            for lab in filtered:
+                self.assertIn(lab, runs)
+            self.assertIn("**PoseBusters pass rates**",
+                          [m.value for m in at.markdown])
         finally:
             shutil.rmtree(sd, ignore_errors=True)
 

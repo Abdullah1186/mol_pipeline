@@ -33,8 +33,11 @@ ENV PORT=8501
 # into an 8-vCPU container, which is what killed the server with
 # "RuntimeError: can't start new thread".
 #
-# Set MOL_PIPELINE_WORKERS to override detection on a host where it does
-# not work; the "[workers]" line logged at startup shows what was found.
+# MOL_PIPELINE_WORKERS raises or lowers the default worker ceiling
+# (MAX_WORKERS, 8) on a host where detection is wrong or a node is
+# bigger. It is a ceiling only: the CPU quota, the memory budget and the
+# task count still apply, so a high value cannot start workers that do
+# not fit. The "[workers]" line logged at startup shows what was found.
 EXPOSE 8501
 
 # --server.address=0.0.0.0 so the host can reach us; --server.headless=true
